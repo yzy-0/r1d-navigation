@@ -2,6 +2,10 @@ import math
 from typing import NamedTuple, Optional
 
 
+# Allow for full rotation about the wheel axle, offset from base_link.
+NAV_IN_PLACE_RADIUS_M = .39
+
+
 class SweepHit(NamedTuple):
     x: float
     y: float
@@ -54,9 +58,9 @@ def turn_clear(grid, x, y):
 def navigation_sweep(position, yaw, forward, angular, distance):
     """Sample the chassis center along a constant body-frame twist."""
     x, y = position
-    body_radius = .45 if angular and abs(forward) <= .015 else .30
     if not forward:
-        return ((x, y),), body_radius
+        return ((x, y),), NAV_IN_PLACE_RADIUS_M if angular else .30
+    body_radius = .45 if angular and abs(forward) <= .015 else .30
 
     steps = math.ceil(distance / .025)
     step = distance / steps

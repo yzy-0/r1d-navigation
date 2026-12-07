@@ -1,0 +1,37 @@
+import math
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "command"))
+from costmap_guard import navigation_sweep, sweep_obstacle
+
+
+def single_cell(x, y, occupancy=100):
+    resolution = .05
+    size = 40
+    index = size // 2
+    offset = (index + .5) * resolution
+    data = [0] * (size * size)
+    data[index * size + index] = occupancy
+    return NS(info=NS(width=size, height=size, resolution=resolution,
+                      origin=NS(position=NS(x=x - offset, y=y - offset))), data=data)
+
+
+class RotationSweepTest(unittest.TestCase):
+    def test_logged_turn_cell_outside_revised_envelope(self):
+        grid = single_cell(.3666, .2396)
+        for direction in (-1., 1.):
+            centers, radius = navigation_sweep((0., 0.), 0., 0., direction * .24, 0.)
+            self.assertIsNotNone(sweep_obstacle(grid, centers, .45))
+            self.assertIsNone(sweep_obstacle(grid, centers, radius))
+
+    def test_close_and_unknown_cells_still_block(self):
+        centers, radius = navigation_sweep((0., 0.), 0., 0., .24, 0.)
+        for occupancy in (100, -1):
+            self.assertIsNotNone(sweep_obstacle(single_cell(.40, 0., occupancy), centers, radius))
+
+    def test_translating_sweeps_keep_their_envelopes(self):
+        self.assertTrue(math.isclose(navigation_sweep((0., 0.), 0., .10, .20, .30)[1], .3125))
+        self.assertTrue(math.isclose(navigation_sweep((0., 0.), 0., .01, .20, .12)[1], .462))
