@@ -1,0 +1,35 @@
+<launch>
+  <arg name="profile"/>
+  <arg name="state"/>
+  <arg name="rviz" default="true"/>
+  <arg name="rviz_config"/>
+  <arg name="nearfield_config"/>
+
+  <rosparam file="$(arg nearfield_config)" command="load" ns="g1_nearfield"/>
+  <node pkg="map_server" type="map_server" name="map_server" args="$(arg profile)/map.yaml" required="true"/>
+  <node pkg="robot_planner" type="service_planner_node" name="service_planner_node" output="screen" required="true">
+    <remap from="/odom" to="/r1d_calibrated/odom"/>
+    <!-- The L2 projection has one publisher in the output stage. -->
+    <remap from="/lio/cloud_world" to="/r1d_g1/unused_g1_cloud"/>
+    <remap from="/map_pointcloud" to="/r1d_g1/unused_g1_projection"/>
+    <remap from="/control/cmd_vel" to="/r1d_g1/preview_cmd_vel"/>
+    <param name="temp_filename" value="$(arg state)"/>
+    <param name="nav_alert/enabled" value="true"/>
+    <param name="global/allow_unknown" value="false"/>
+    <rosparam ns="global_costmap">
+      global_frame: map
+      robot_base_frame: base_link_calibrated
+      robot_radius: 0.35
+      track_unknown_space: true
+      transform_tolerance: 0.5
+      update_frequency: 3.0
+      publish_frequency: 1.0
+      plugins:
+        - {name: static_layer, type: "costmap_2d::StaticLayer"}
+        - {name: inflation_layer, type: "costmap_2d::InflationLayer"}
+      static_layer: {map_topic: /map, track_unknown_space: true}
+      inflation_layer: {inflation_radius: 0.5, cost_scaling_factor: 8.0}
+    </rosparam>
+  </node>
+  <node if="$(arg rviz)" pkg="rviz" type="rviz" name="r1d_g1_rviz" args="-d $(arg rviz_config)"/>
+</launch>

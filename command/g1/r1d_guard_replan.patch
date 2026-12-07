@@ -1,0 +1,46 @@
+--- a/include/plan_manage/scan_replan_fsm.h
++++ b/include/plan_manage/scan_replan_fsm.h
+@@ -142,3 +142,5 @@
+     ros::Subscriber controller_progress_sub_;
+     void controllerProgress(const std_msgs::StringConstPtr& msg);
++    ros::Subscriber r1d_guard_replan_sub_;
++    void r1dGuardReplan(const std_msgs::StringConstPtr& msg);
+     double trajectoryProgress() const;
+--- a/src/scan_replan_fsm.cpp
++++ b/src/scan_replan_fsm.cpp
+@@ -119,3 +119,5 @@
+     ros::param::param<std::string>("/body_pose_topic", body_pose_topic, std::string("/quad_0/body_pose"));
+     odom_sub_ = nh.subscribe(body_pose_topic, 1, &SCANReplanFSM::odometryCallback, this);
++    if (body_pose_topic == "/r1d_calibrated/odom" && endpointRecoveryEnabled())
++      r1d_guard_replan_sub_ = nh.subscribe("/r1d_g1/guard_replan", 1, &SCANReplanFSM::r1dGuardReplan, this);
+     go2_execution_frozen_sub_ = nh.subscribe("/planning/go2_execution_frozen", 10, &SCANReplanFSM::go2ExecutionFrozenCallback, this);
+@@ -1370,4 +1372,29 @@
+     go2_execution_frozen_ = msg->data;
+   }
+ 
++  void SCANReplanFSM::r1dGuardReplan(const std_msgs::StringConstPtr& msg) {
++    if (exec_state_ != EXEC_TRAJ && exec_state_ != REPLAN_TRAJ) return;
++    const double now = nav_alert::monotonic();
++    if (!endpointRecoveryAuthorized(now) || !endpointInputsFresh(now) || endpoint_alignment_only_) return;
++    int id;
++    try {
++      boost::property_tree::ptree tree;
++      std::istringstream input(msg->data);
++      boost::property_tree::read_json(input, tree);
++      const double sent = tree.get<double>("source_monotonic_s");
++      id = tree.get<int>("traj_id");
++      if (!std::isfinite(sent) || sent > now || now - sent > .5 ||
++          tree.get<std::string>("goal_key") != nav_alert_accepted_key_ ||
++          tree.get<std::string>("planner_boot_id") != nav_alert_boot_ ||
++          id != planner_manager_->local_data_.traj_id_ ||
++          !nav_alert_motion_.matches(nav_alert_goal_, id)) return;
++    } catch (const boost::property_tree::ptree_error&) {
++      ROS_WARN_THROTTLE(5., "[R1D_GUARD_REPLAN] invalid guard report");
++      return;
++    }
++    obstacleWait("R1D_CHASSIS_SWEEP_BLOCKED");
++    navAlertPublish(ros::WallTimerEvent{});
++    ROS_INFO("[R1D_GUARD_REPLAN] accepted traj_id=%d", id);
++  }
++
+   void SCANReplanFSM::controllerProgress(const std_msgs::StringConstPtr& msg) {

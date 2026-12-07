@@ -1,0 +1,268 @@
+--- a/include/ros/ROSWrapper.h
++++ b/include/ros/ROSWrapper.h
+@@ -57,6 +57,8 @@
+   ~ROSWrapper(){};
+   using Ptr = std::shared_ptr<ROSWrapper>;
+   bool sync_measure(MeasureGroup&);
++  void enableRelocationSynchronization() { relocation_sync_ = true; }
++  void requestFreshMeasurements() { fresh_after_registration_ = true; }
+   void spinOnce(){
+     self_queue_.callAvailable();
+   }
+@@ -73,6 +75,8 @@
+     lidar_buffer_.clear();
+     imu_buffer_.clear();
+     lidar_pushed_ = false;
++    fresh_after_registration_ = false;
++    synchronization_lost_ = false;
+     last_timestamp_imu_ = -1.0;
+     last_timestamp_lidar_ = -1.0;
+   }
+@@ -107,6 +111,10 @@
+   std::deque<IMUData>   imu_buffer_;
+   std::deque<LidarData> lidar_buffer_;
+   ros::Publisher final_pub_cloud_world_;
++  bool sync_relocation_measure(MeasureGroup&);
++  bool relocation_sync_ = false;
++  bool fresh_after_registration_ = false;
++  bool synchronization_lost_ = false;
+   bool lidar_pushed_ = false;
+   double last_timestamp_imu_ = -1.0;
+   double last_timestamp_lidar_ = -1.0;
+--- a/src/ros/ROSWrapper.cpp
++++ b/src/ros/ROSWrapper.cpp
+@@ -277,6 +277,7 @@
+ }
+ 
+ void ROSWrapper::stdMsgHandler(const sensor_msgs::PointCloud2::ConstPtr& msg){
++  if (relocation_sync_ && (synchronization_lost_ || msg->header.stamp.isZero())) return;
+   // if(msg->data.size() < 10 || !start_localization_flag_) return;
+   
+   LidarData lidar_data;
+@@ -342,6 +343,7 @@
+       lidar_data.pc->emplace_back(
+           pt.x, pt.y, pt.z, pt.intensity, pt.time);
+     }
++    if (lidar_data.pc->empty()) return;
+     lidar_data.end_time = lidar_data.start_time + lidar_data.pc->points.back().offset_time;
+     break;
+   }
+@@ -397,6 +399,7 @@
+ }
+ 
+ void ROSWrapper::imuHandler(const sensor_msgs::Imu::ConstPtr& msg){
++  if (relocation_sync_ && (synchronization_lost_ || msg->header.stamp.isZero())) return;
+   // if (!start_localization_flag_) return;
+   IMUData data;
+   data.secs = msg->header.stamp.toSec();
+@@ -407,6 +410,8 @@
+                  msg->angular_velocity.y,
+                  msg->angular_velocity.z);
+ 
++  if (relocation_sync_ && (!data.acc.allFinite() || !data.gyr.allFinite() ||
++                           data.secs <= last_timestamp_imu_)) return;
+   if (data.secs < last_timestamp_imu_) {
+     LOG(WARNING) << "imu loop back, clear buffer";
+     imu_buffer_.clear();
+@@ -472,7 +477,73 @@
+ }
+ 
+ 
++bool ROSWrapper::sync_relocation_measure(MeasureGroup& meas) {
++  constexpr double max_imu_gap = 0.05;
++  if (synchronization_lost_ || imu_buffer_.size() < 2) return false;
++
++  if (fresh_after_registration_) {
++    auto newest = lidar_buffer_.end();
++    for (auto it = lidar_buffer_.begin(); it != lidar_buffer_.end(); ++it) {
++      if (it->end_time <= last_timestamp_imu_) newest = it;
++    }
++    if (newest == lidar_buffer_.end()) return false;
++    lidar_buffer_.erase(lidar_buffer_.begin(), newest);
++    last_timestamp_lidar_ = -1.0;
++  }
++
++  while (!lidar_buffer_.empty()) {
++    const auto& scan = lidar_buffer_.front();
++    if (!std::isfinite(scan.start_time) || !std::isfinite(scan.end_time) ||
++        scan.start_time <= 0.0 || scan.end_time <= scan.start_time ||
++        scan.end_time <= last_timestamp_lidar_) {
++      lidar_buffer_.pop_front();
++      continue;
++    }
++    if (last_timestamp_imu_ < scan.end_time) return false;
++    const double begin = last_timestamp_lidar_ > 0.0
++                           ? last_timestamp_lidar_ : scan.start_time;
++    while (imu_buffer_.size() > 1 && imu_buffer_[1].secs <= begin) {
++      imu_buffer_.pop_front();
++    }
++    bool covered = imu_buffer_.front().secs <= begin;
++    for (std::size_t i = 1; covered && i < imu_buffer_.size(); ++i) {
++      if (imu_buffer_[i].secs - imu_buffer_[i - 1].secs > max_imu_gap) covered = false;
++      if (imu_buffer_[i].secs >= scan.end_time) break;
++    }
++    if (!covered) {
++      if (eskf_ && eskf_->init_) {
++        synchronization_lost_ = true;
++        imu_buffer_.clear();
++        lidar_buffer_.clear();
++        ROS_ERROR("IMU coverage lost; relocation required before publishing odometry again");
++        return false;
++      }
++      ROS_WARN_THROTTLE(1.0, "Skipping relocation startup scan without IMU coverage");
++      lidar_buffer_.pop_front();
++      last_timestamp_lidar_ = -1.0;
++      continue;
++    }
++    meas.imu.clear();
++    for (const auto& imu : imu_buffer_) {
++      if (imu.secs > scan.end_time) break;
++      meas.imu.push_back(imu);
++    }
++    if (meas.imu.size() < 2) return false;
++    meas.lidar = scan;
++    last_timestamp_lidar_ = scan.end_time;
++    for (std::size_t i = 1; i < meas.imu.size(); ++i) imu_buffer_.pop_front();
++    lidar_buffer_.pop_front();
++    if (fresh_after_registration_) {
++      fresh_after_registration_ = false;
++      ROS_INFO("Relocation resumed from a synchronized scan after registration");
++    }
++    return true;
++  }
++  return false;
++}
++
+ bool ROSWrapper::sync_measure(MeasureGroup& meas){
++  if (relocation_sync_) return sync_relocation_measure(meas);
+   if (lidar_buffer_.empty() || imu_buffer_.empty()) {
+     return false;
+   }else{
+@@ -514,9 +585,7 @@
+ void ROSWrapper::pub_odom(const NavState& state){
+   nav_msgs::Odometry odom;
+   odom.header.frame_id = "map";
+-  double __ts = state.timestamp;
+-  if (!(__ts > 0.0)) __ts = ros::Time::now().toSec();  // 初始化瞬间 timestamp=-1，兜底
+-  odom.header.stamp = ros::Time().fromSec(__ts);
++  odom.header.stamp = ros::Time().fromSec(state.timestamp);
+   odom.pose.pose.position.x = state.p[0];
+   odom.pose.pose.position.y = state.p[1];
+   odom.pose.pose.position.z = state.p[2];
+--- a/src/apps/relocation_node.cpp
++++ b/src/apps/relocation_node.cpp
+@@ -18,6 +18,7 @@
+   LoadParamFromRos(nh);
+ 
+   ROSWrapper::Ptr data_wrapper = std::make_shared<ROSWrapper>();
++  data_wrapper->enableRelocationSynchronization();
+   auto lio = std::make_shared<SuperLIOReLoc>();
+   lio->setROSWrapper(data_wrapper);
+   lio->init();
+--- a/src/lio/super_lio_reloc.cpp
++++ b/src/lio/super_lio_reloc.cpp
+@@ -91,7 +91,9 @@
+   LOG(INFO) << GREEN << " ---> [SuperLIO]: initialized." << RESET;
+ 
+   auto start_time = std::chrono::high_resolution_clock::now();
+-  SuperLIOReLoc::map_init();
++  if (!SuperLIOReLoc::map_init()) {
++    throw std::runtime_error("Relocation requires a readable, nonempty prior map");
++  }
+   auto end_time = std::chrono::high_resolution_clock::now();
+   auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+   LOG(INFO) << GREEN << " ---> [SuperLIO]: Map init success. Time: " << duration.count() << " ms." << RESET;
+@@ -102,7 +104,11 @@
+ 
+ bool SuperLIOReLoc::map_init(){
+   static bool pcd_loaded = false;
+-  if(pcd_loaded) return true;
++  if (pcd_loaded) {
++    kf_->SetLastObsTime(measures_.lidar.end_time);
++    kf_->SetObsTime(measures_.lidar.end_time);
++    return true;
++  }
+ 
+   std::string map_name = g_save_map_dir + "/" + g_map_name;
+   if(pcl::io::loadPCDFile<PointType>(map_name, *point_map_) == -1){
+@@ -112,6 +118,7 @@
+ 
+   std::vector<int> useless_indices;
+   pcl::removeNaNFromPointCloud(*point_map_, *point_map_, useless_indices);
++  if (point_map_->empty()) return false;
+ 
+   VV3 point_map_v3;
+   point_map_v3.reserve(point_map_->size());
+@@ -185,7 +192,21 @@
+ 
+   LOG(INFO) << YELLOW << " ---> INIT start... obs_data size: " << init_obs_data_->size() << " target size: " << point_map_->size() << RESET;
+ 
+-  V3 gravity = - mean_acce * g_gravity_norm / mean_acce.norm();
++  auto reset_initial_observations = [&] {
++    imu_cout = 0;
++    init_frame_count = 0;
++    init_obs_data_->clear();
++    mean_gyro.setZero();
++    mean_acce.setZero();
++    data_wrapper_->requestFreshMeasurements();
++  };
++  const double acceleration_norm = mean_acce.norm();
++  if (!std::isfinite(acceleration_norm) || acceleration_norm < 1e-6) {
++    ROS_WARN("Relocation rejected: invalid mean IMU acceleration");
++    reset_initial_observations();
++    return false;
++  }
++  V3 gravity = - mean_acce * g_gravity_norm / acceleration_norm;
+   V3 ref_gravity(0, 0, - g_gravity_norm);
+   M3 init_rot = Quat::FromTwoVectors(gravity, ref_gravity).toRotationMatrix();
+   V3 n = init_rot.col(0);
+@@ -228,17 +249,22 @@
+   if (icp.hasConverged() == false || icp.getFitnessScore() > 100.5)
+   // if (icp.hasConverged() == false)
+   {
+-    /// reset init state.
+-    imu_cout = 0;
+-    init_frame_count = 0;
+-    init_obs_data_->clear();
+-    mean_gyro = V3::Zero();
+-    mean_acce = V3::Zero();
++    reset_initial_observations();
+     LOG(INFO) << RED << " ---> Global ICP Converged Fail! FitnessScore: " << icp.getFitnessScore() << RESET;
+     return false;
+   } else{
+     init_guess_T = icp.getFinalTransformation().cast<scalar>();
+-    LOG(INFO) << GREEN << " ---> Global ICP Converged Succeed! FitnessScore: " << icp.getFitnessScore() << RESET;
++    const V3 mapped_up = init_guess_T.block<3, 3>(0, 0) * (mean_acce / acceleration_norm);
++    const double tilt_deg = std::atan2(mapped_up.head<2>().norm(), mapped_up.z()) * 180.0 / M_PI;
++    constexpr double max_gravity_error_deg = 5.0;
++    if (!init_guess_T.allFinite() || !std::isfinite(tilt_deg) ||
++        tilt_deg > max_gravity_error_deg) {
++      ROS_WARN("Relocation rejected: ICP/IMU gravity error %.2f deg (limit %.1f deg)",
++               tilt_deg, max_gravity_error_deg);
++      reset_initial_observations();
++      return false;
++    }
++    LOG(INFO) << GREEN << " ---> Global ICP accepted. FitnessScore: " << icp.getFitnessScore() << RESET;
+   }
+ 
+   LOG(INFO) << GREEN << "\n" << init_guess_T << RESET;
+@@ -259,6 +285,7 @@
+   state.p = init_guess_T.block<3, 1>(0, 3);
+   state.timestamp = -1.0;
+   kf_->SetX(state);
++  data_wrapper_->requestFreshMeasurements();
+   sys_init_pose_ = kf_->GetSE3();
+ 
+   {
+@@ -306,6 +333,11 @@
+ 
+ void SuperLIOReLoc::Output() {
+   auto state = kf_->GetNavState();
++  if (!std::isfinite(state.timestamp) || state.timestamp <= 0.0 ||
++      !state.p.allFinite() || !state.R.R_.allFinite()) {
++    ROS_WARN_THROTTLE(1.0, "Relocation state is invalid; publication skipped");
++    return;
++  }
+   data_wrapper_->pub_odom(state);  
+ 
+   Eigen::Matrix4f transformation = Eigen::Matrix4f::Identity();

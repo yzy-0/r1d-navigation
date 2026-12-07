@@ -1,0 +1,29 @@
+<launch>
+  <arg name="cruise_speed" default="0.25"/>
+  <param name="/body_pose_topic" value="/r1d_calibrated/odom"/>
+  <include file="$(find scan_planner)/launch/r1d_advanced_param.xml">
+    <arg name="nav_alert_enabled" value="true"/>
+    <arg name="doorway_mode" value="off"/>
+    <arg name="is_real_world" value="true"/>
+    <arg name="navi_mode" value="3"/>
+    <arg name="sensor_type" value="lidar"/>
+    <arg name="body_pose_topic" value="/r1d_calibrated/odom"/>
+    <arg name="sensor_pose_topic" value="/lio/odom"/>
+    <arg name="cloud_topic" value="/map_pointcloud"/>
+    <arg name="cloud_is_world" value="true"/>
+    <arg name="depth_topic" value="/r1d_g1/unused_depth"/>
+    <arg name="cx" value="317.1918"/>
+    <arg name="cy" value="256.4807"/>
+    <arg name="fx" value="609.5884"/>
+    <arg name="fy" value="609.2202"/>
+    <arg name="max_vel" value="$(arg cruise_speed)"/>
+  </include>
+  <node pkg="scan_planner" name="closed_loop_controller" type="closed_loop_controller" output="screen" required="true">
+    <remap from="/control/cmd_vel" to="/r1d_g1/preview_cmd_vel"/>
+    <param name="nav_alert/enabled" value="true"/>
+    <param name="doorway/mode" value="off"/>
+    <param name="max_vx" type="double" value="$(arg cruise_speed)"/>
+    <param name="max_vy" value="0.0"/>
+    <param name="max_vyaw" value="0.18"/>
+  </node>
+</launch>

@@ -1,0 +1,48 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz/Map
+      Name: Map
+      Enabled: true
+      Topic: /map
+    - Class: rviz/Odometry
+      Name: R1-D
+      Enabled: true
+      Topic: /r1d_calibrated/odom
+      Keep: 1
+      Shape: {Value: Arrow, Color: "255; 160; 0", Shaft Length: 0.52, Head Length: 0.18}
+    - Class: rviz/Path
+      Name: Global path
+      Enabled: true
+      Topic: /planner/global_path_ros
+      Color: 0; 225; 70
+    - Class: rviz/PointCloud2
+      Name: L2 obstacles
+      Enabled: true
+      Topic: /map_pointcloud
+      Style: Flat Squares
+      Size (m): 0.08
+      Alpha: 1
+      Color Transformer: FlatColor
+      Color: 255; 190; 45
+    - Class: rviz/Marker
+      Name: Local trajectory
+      Enabled: true
+      Marker Topic: /scan_planner_node/optimal_list
+  Enabled: true
+  Global Options:
+    Fixed Frame: map
+    Frame Rate: 25
+  Tools:
+    - Class: rviz/Interact
+    - Class: rviz/MoveCamera
+    - Class: rviz/SetGoal
+      Topic: /move_base_simple/goal
+  Views:
+    Current: {Class: rviz/TopDownOrtho, Name: TopDownOrtho, Scale: 46, Angle: 0, X: 8, Y: -3}
+Window Geometry:
+  Width: 1250
+  Height: 800

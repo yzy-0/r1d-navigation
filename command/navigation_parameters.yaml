@@ -1,0 +1,16 @@
+DWAPlannerROS:
+  odom_topic: /r1d_nav/odom
+  max_vel_trans: 0.14
+  max_vel_x: 0.14
+  min_vel_trans: 0.04
+  min_vel_x: 0.0
+  min_vel_y: 0.0
+  max_vel_y: 0.0
+  max_vel_theta: 0.18
+  min_vel_theta: 0.10
+  acc_lim_x: 0.30
+  acc_lim_theta: 0.88
+  xy_goal_tolerance: 0.10
+  yaw_goal_tolerance: 0.16
+clearing_rotation_allowed: false
+recovery_behavior_enabled: false

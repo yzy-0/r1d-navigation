@@ -1,0 +1,18 @@
+# Offline calibration candidate. XYZ in meters, RPY in radians, quaternion in xyzw.
+# For a parent and child, p_parent = rotation * p_child + xyz.
+base_to_lidar:
+  parent: base_link
+  child: unilidar_lidar
+  xyz: [-0.133184, -0.000016, -0.047115]
+  rpy: [0.21563664, 0.44848868, 0.48081217]
+  quaternion_xyzw: [0.04925992, 0.23970054, 0.20754679, 0.94712272]
+base_to_imu:
+  parent: base_link
+  child: unilidar_imu
+  xyz: [-0.13075385, -0.01650427, -0.04073156]
+  quaternion_xyzw: [0.04925992, 0.23970054, 0.20754679, 0.94712272]
+lidar_to_imu:
+  parent: unilidar_lidar
+  child: unilidar_imu
+  xyz: [-0.007698, -0.014655, 0.006670]
+  quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]

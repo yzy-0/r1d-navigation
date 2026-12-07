@@ -1,0 +1,157 @@
+"""Forward-only path following in the R1-D base frame."""
+import math
+
+import numpy as np
+from scipy.interpolate import BSpline
+
+
+CRUISE_MPS = .25
+MOVING_YAW_LIMIT = .18
+TURN_YAW_LIMIT = .24
+LATERAL_ACCEL_LIMIT = .025
+GOAL_DISTANCE = .12
+GOAL_ALIGNMENT_EXIT_DISTANCE = .18
+GOAL_HEADING = .12
+TURN_START_ERROR = .80
+TURN_EXIT_ERROR = .28
+
+
+def angle_delta(a, b):
+    return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
+class ChassisPath:
+    def __init__(self, message):
+        points = np.asarray([(p.x, p.y) for p in message.pos_pts], dtype=float)
+        knots = np.asarray(message.knots, dtype=float)
+        degree = message.order
+        if (degree != 3 or not 4 <= len(points) <= 4096 or len(knots) != len(points) + degree + 1
+                or not np.isfinite(points).all() or not np.isfinite(knots).all()
+                or (np.diff(knots) < 0.).any()):
+            raise ValueError('invalid G1 trajectory')
+        begin, end = knots[degree], knots[len(points)]
+        if not .001 <= end - begin <= 1200.:
+            raise ValueError('invalid G1 trajectory duration')
+        spline = BSpline(knots, points, degree, extrapolate=False)
+        knots_in_range = np.unique(knots[degree:len(points) + 1])
+        segment_samples = np.maximum(1, np.ceil(np.diff(knots_in_range) / .04).astype(int))
+        if segment_samples.sum() > 35000:
+            raise ValueError('G1 trajectory is too large')
+        times = np.concatenate([
+            np.linspace(a, b, count, endpoint=False)
+            for a, b, count in zip(knots_in_range, knots_in_range[1:], segment_samples)
+        ] + [np.asarray([end])])
+        sampled = spline(times)
+        lengths = np.linalg.norm(np.diff(sampled, axis=0), axis=1)
+        if not np.isfinite(sampled).all() or lengths.max() > .15:
+            raise ValueError('noncontinuous G1 trajectory')
+        keep = np.r_[True, lengths > 1e-5]
+        self.samples = sampled[keep]
+        self.stations = np.r_[0., np.linalg.norm(np.diff(self.samples, axis=0), axis=1).cumsum()]
+        self.length = float(self.stations[-1])
+
+    def lookahead(self, position, previous_station):
+        if self.length < .035:
+            return None
+        begin, end = (0., 1.) if previous_station is None else (
+            max(0., previous_station - .08), previous_station + .45)
+        i = max(0, int(np.searchsorted(self.stations, begin, side='right')) - 1)
+        j = min(len(self.samples) - 1, int(np.searchsorted(self.stations, end, side='right')))
+        starts = self.samples[i:j]
+        segments = self.samples[i + 1:j + 1] - starts
+        lengths = np.diff(self.stations[i:j + 1])
+        offsets = np.asarray(position) - starts
+        lower = np.clip((begin - self.stations[i:j]) / lengths, 0., 1.)
+        upper = np.clip((end - self.stations[i:j]) / lengths, 0., 1.)
+        fractions = np.clip(np.einsum('ij,ij->i', segments, offsets) / lengths**2, lower, upper)
+        errors = np.linalg.norm(offsets - segments * fractions[:, None], axis=1)
+        minimum = float(errors.min())
+        if minimum > .40:
+            return None
+        # At a crossing, favor the earliest nearly equivalent projection.
+        index = int(np.flatnonzero(errors <= minimum + .01)[0])
+        station = float(self.stations[i + index] + lengths[index] * fractions[index])
+        if previous_station is not None:
+            station = max(previous_station, station)
+        aim = min(station + .50, self.length)
+        x, y = (float(np.interp(aim, self.stations, values)) for values in self.samples.T)
+        return station, (x, y)
+
+
+class PathTracker:
+    def __init__(self):
+        self.identity = None
+        self.station = None
+        self.turn_sign = 0.
+        self.turn_heading = None
+        self.aligned_pose_stamp = None
+        self.goal_alignment = False
+
+    def command(self, goal, trajectory, path, position, yaw, final_yaw, goal_distance, terminal,
+                pose_stamp=None):
+        identity = (goal, trajectory)
+        if self.identity != identity:
+            if self.identity is None or self.identity[0] != goal:
+                self.reset_turn()
+                self.goal_alignment = False
+            self.identity, self.station = identity, None
+
+        if goal_distance > GOAL_ALIGNMENT_EXIT_DISTANCE:
+            self.goal_alignment = False
+        if terminal and goal_distance <= GOAL_DISTANCE and not self.goal_alignment:
+            self.reset_turn()
+            self.goal_alignment = True
+        if self.goal_alignment:
+            return self.turn(angle_delta(final_yaw, yaw), GOAL_HEADING)
+        target = path.lookahead(position, self.station)
+        if target is None:
+            return None
+        station, (x, y) = target
+        remaining = path.length - station
+        if remaining <= .06:
+            self.reset_turn()
+            return 0., 0.
+
+        dx, dy = x - position[0], y - position[1]
+        heading = math.atan2(dy, dx)
+        error = angle_delta(heading, yaw)
+        if self.turn_heading is None and abs(error) > TURN_START_ERROR:
+            self.turn_heading = heading
+            self.turn_sign = math.copysign(1., error)
+        if self.turn_heading is not None:
+            locked_error = angle_delta(self.turn_heading, yaw)
+            if abs(locked_error) > TURN_EXIT_ERROR:
+                self.aligned_pose_stamp = None
+                return 0., self.turn_sign * min(TURN_YAW_LIMIT, max(.10, .70 * abs(locked_error)))
+            if pose_stamp is not None and (
+                    self.aligned_pose_stamp is None or pose_stamp <= self.aligned_pose_stamp):
+                self.aligned_pose_stamp = pose_stamp
+                return 0., 0.
+            self.reset_turn()
+            if abs(error) > TURN_START_ERROR:
+                return 0., 0.
+        self.station = station
+
+        curvature = 2. * math.sin(error) / max(.12, math.hypot(dx, dy))
+        if abs(curvature) < .10:
+            curvature = 0.
+        speed = min(CRUISE_MPS, math.sqrt(.45 * remaining))
+        if terminal:
+            speed = min(speed, math.sqrt(.45 * max(0., goal_distance - GOAL_DISTANCE / 2)))
+        if abs(curvature) > 1e-6:
+            speed = min(speed, MOVING_YAW_LIMIT / abs(curvature),
+                        math.sqrt(LATERAL_ACCEL_LIMIT / abs(curvature)))
+        return speed, speed * curvature
+
+    def reset_turn(self):
+        self.turn_sign = 0.
+        self.turn_heading = None
+        self.aligned_pose_stamp = None
+
+    def turn(self, error, tolerance):
+        if abs(error) <= tolerance:
+            self.turn_sign = 0.
+            return 0., 0.
+        if abs(error) < 2.8 or not self.turn_sign:
+            self.turn_sign = math.copysign(1., error)
+        return 0., self.turn_sign * min(TURN_YAW_LIMIT, max(.10, .70 * abs(error)))
