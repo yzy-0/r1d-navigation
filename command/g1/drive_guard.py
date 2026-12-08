@@ -43,6 +43,8 @@ REPLAN_CONFIRM_S = .35
 REPLAN_RETRY_S = 1.
 REPLAN_RESPONSE_S = 3.
 SWEEP_LOG_INTERVAL_S = 1.
+TRACKER_LOG_INTERVAL_S = 1.
+TRACKER_TURN_LOG_INTERVAL_S = .20
 BRIDGE_TIMEOUT_S = .16
 GUARD_LOOP_S = .035
 POSE_RECOVERY_S = 1.5
@@ -195,6 +197,11 @@ class DriveGuard:
         self.message = None
         self.last_sweep_log = {}
         self.pending_sweep_log = None
+        self.last_tracker_log = 0.
+        self.previous_tracker_pose = None
+        self.previous_tracker_command_sign = 0
+        self.previous_tracker_identity = None
+        self.tracker_context = None
         self.gear_vmax = 1.
         self.master = rosgraph.Master(rospy.get_name())
         self.output = rospy.Publisher(COMMAND_TOPIC, Twist, queue_size=1, tcp_nodelay=True)
@@ -361,6 +368,53 @@ class DriveGuard:
         record['published_wz_rad_s'] = command.angular.z
         print('G1_SWEEP_DIAG ' + json.dumps(record, separators=(',', ':')), flush=True)
 
+    def log_tracker_diagnostic(self, command):
+        context = self.tracker_context
+        if context is None:
+            return
+        now = time.monotonic()
+        identity = (context['goal_stamp_ns'], context['traj_id'])
+        if self.previous_tracker_identity is None or self.previous_tracker_identity[0] != identity[0]:
+            self.previous_tracker_command_sign = 0
+            self.previous_tracker_pose = None
+        pose_stamp = context['pose_stamp_ns']
+        yaw = context['pose_yaw_rad']
+        previous = self.previous_tracker_pose
+        odom_yaw_rate = None
+        if previous is not None and pose_stamp > previous[0]:
+            dt = (pose_stamp - previous[0]) * 1e-9
+            if 1e-3 < dt <= SENSORS['pose']:
+                odom_yaw_rate = angle_delta(yaw, previous[1]) / dt
+        self.previous_tracker_pose = (pose_stamp, yaw)
+
+        command_sign = 1 if command.angular.z > .01 else -1 if command.angular.z < -.01 else 0
+        events = self.tracker.diagnostic_events
+        if (command_sign and self.previous_tracker_command_sign
+                and command_sign != self.previous_tracker_command_sign):
+            events = [*events, {'event': 'ANGULAR_COMMAND_REVERSED',
+                                'from_sign': self.previous_tracker_command_sign, 'to_sign': command_sign}]
+        if command_sign:
+            self.previous_tracker_command_sign = command_sign
+
+        identity_changed = identity != self.previous_tracker_identity
+        self.previous_tracker_identity = identity
+        near_goal = context['goal_distance_m'] <= .50
+        interval = TRACKER_TURN_LOG_INTERVAL_S if command_sign or near_goal else TRACKER_LOG_INTERVAL_S
+        if not events and not identity_changed and now - self.last_tracker_log < interval:
+            return
+        record = {
+            **context,
+            **self.tracker.diagnostic_values,
+            'events': events,
+            'ros_time_ns': rospy.Time.now().to_nsec(),
+            'odom_yaw_rate_rad_s': odom_yaw_rate,
+            'published_vx_mps': command.linear.x,
+            'published_wz_rad_s': command.angular.z,
+        }
+        print('G1_TRACKER_DIAG ' + json.dumps(record, separators=(',', ':')), flush=True)
+        self.tracker.diagnostic_events.clear()
+        self.last_tracker_log = now
+
     def request_obstacle_replan(self, stamp, key, boot, trajectory, hit):
         now = time.monotonic()
         blocked_s = now - self.obstacle_hold_started
@@ -447,6 +501,7 @@ class DriveGuard:
         self.report('G1_STOP ' + reason + ' | select a new RViz goal')
 
     def command(self):
+        self.tracker_context = None
         previous_clear_grid = self.recovery_grid
         self.recovery_grid = None
         goal = self.goal
@@ -536,7 +591,11 @@ class DriveGuard:
         if endpoint:
             if goal_distance > .25:
                 return Twist()
-            motion = self.tracker.turn(angle_delta(final_yaw, yaw), GOAL_HEADING)
+            self.tracker.diagnostic_events.clear()
+            error = angle_delta(final_yaw, yaw)
+            motion = self.tracker.turn(error, GOAL_HEADING)
+            self.tracker.record_diagnostic('PLANNER_ENDPOINT_ALIGNMENT', target_heading_rad=final_yaw,
+                                           target_error_rad=error, turn_sign=self.tracker.turn_sign)
         else:
             path = next((path for number, received, path in self.trajectories
                          if number == trajectory and received >= self.goal_received), None)
@@ -547,13 +606,24 @@ class DriveGuard:
                         and math.dist(path.samples[-1], goal_xy) <= .15)
             motion = self.tracker.command((stamp, key, planner_boot), trajectory, path, position,
                                           yaw, final_yaw, goal_distance, terminal, pose_stamp)
-            if motion is None:
-                self.report('G1_HOLD R1-D outside local trajectory tracking window')
-                return Twist()
+        feedback_message = sensors['feedback']
+        feedback = feedback_message.twist
+        self.tracker_context = {
+            'goal_stamp_ns': stamp, 'traj_id': trajectory, 'controller_mode': controller.get('mode'),
+            'pose_stamp_ns': pose_stamp.to_nsec(), 'pose_xy_m': position, 'pose_yaw_rad': yaw,
+            'goal_xy_m': goal_xy, 'goal_distance_m': goal_distance,
+            'final_heading_rad': final_yaw, 'requested_vx_mps': motion[0] if motion else None,
+            'requested_wz_rad_s': motion[1] if motion else None,
+            'feedback_stamp_ns': feedback_message.header.stamp.to_nsec(),
+            'feedback_vx_mps': feedback.linear.x, 'feedback_dds_wz_rad_s': feedback.angular.z,
+            'feedback_chassis_wz_rad_s': -feedback.angular.z,
+        }
+        if motion is None:
+            self.report('G1_HOLD R1-D outside local trajectory tracking window')
+            return Twist()
 
         command = Twist()
         command.linear.x, command.angular.z = motion
-        feedback = sensors['feedback'].twist
         if not command.linear.x and abs(feedback.linear.x) >= .035:
             command.angular.z = 0.
         now = rospy.Time.now()
@@ -634,6 +704,11 @@ class DriveGuard:
             self.report(f'G1_RESUME goal_stamp={stamp} traj_id={trajectory}')
         if turn_heading is not None:
             self.tracker.start_path_turn(turn_heading, yaw)
+            self.tracker.record_diagnostic(
+                'SWEEP_ALIGNMENT_TURN', goal_distance_m=goal_distance, yaw_rad=yaw,
+                target_heading_rad=turn_heading, target_error_rad=angle_delta(turn_heading, yaw),
+                locked_heading_rad=turn_heading, turn_sign=self.tracker.turn_sign,
+            )
             print(f'G1_TURN_AFTER_SWEEP goal_stamp={stamp} traj_id={trajectory} '
                   f'wz_rad_s={command.angular.z:.3f}', flush=True)
         if command.linear.x or command.angular.z:
@@ -771,7 +846,7 @@ def main():
                   f'yaw_rad={straight.heading:.3f}', flush=True)
         else:
             guard.cutoff = rospy.Time.now().to_nsec()
-            print(f'G1_DRIVE_READY cruise_mps={CRUISE_MPS:.2f} tracker=r1d_path sweep_diag=on '
+            print(f'G1_DRIVE_READY cruise_mps={CRUISE_MPS:.2f} tracker=r1d_path sweep_diag=on tracker_diag=on '
                   f'retry_sweep_min_m={RETRY_SWEEP_MIN_M:.2f} '
                   f'gear_vmax_mps={guard.gear_vmax:.2f} | select a new 2D Nav Goal in RViz', flush=True)
         while not rospy.is_shutdown():
@@ -780,10 +855,15 @@ def main():
             if is_straight:
                 command = guard.straight_command(straight)
             else:
-                command = ramp.step(guard.command(), guard.moving_goal, time.monotonic())
+                requested = guard.command()
+                if guard.tracker_context is not None:
+                    guard.tracker_context['guard_vx_mps'] = requested.linear.x
+                    guard.tracker_context['guard_wz_rad_s'] = requested.angular.z
+                command = ramp.step(requested, guard.moving_goal, time.monotonic())
             guard.output.publish(command)
             if not is_straight:
                 guard.log_published_command(command)
+                guard.log_tracker_diagnostic(command)
             if is_straight and not command.linear.x:
                 reached = True
                 break

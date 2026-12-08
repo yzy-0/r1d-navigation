@@ -39,7 +39,7 @@ bash ~/ros_pkg_r1d/command/g1/6drive.sh
 
 ## 验收与排查
 
-在 `~/ros_pkg_r1d/bags/r1d-g1-drive.*/drive.log` 检查 `G1_SWEEP_DIAG`、`G1_REPLAN_REQUEST`、`G1_REPLAN_BLOCKED` 和 `G1_RESUME`。扫掠诊断记录请求及实测速度、命中格在车体坐标下的位置、低速重试和最终输出速度。局部规划器输出的 `[R1D_GUARD_REPLAN] accepted` 可与底盘日志按轨迹编号核对。
+在 `~/ros_pkg_r1d/bags/r1d-g1-drive.*/drive.log` 检查 `G1_TRACKER_DIAG` 和 `G1_SWEEP_DIAG`。跟踪诊断在状态切换、轨迹变化或发布的角速度反向时立即记录，转向及距目标 **0.50 m** 内约每 **0.20 s** 采样，其余跟踪阶段约每秒采样。记录包含目标与锁定航向误差、跟踪器请求、保护输出、实际发布指令、DDS 反馈及定位推算的角速度。扫掠诊断记录占用格、低速或转向复核和最终输出速度。`G1_REPLAN_REQUEST`、`G1_REPLAN_BLOCKED`、`G1_RESUME` 及局部规划器的 `[R1D_GUARD_REPLAN] accepted` 可按轨迹编号核对。
 
 已有现场运行记录显示 R1-D 到达过 11.116 m 规划路线的目标，停车点距目标约 0.102 m。这发生在最新绕行修复之前。之后用 61 号轨迹日志重建的 53 个单格场景中，新参数的低速重试均避开原记录命中格，另外核对了正前方障碍和实测速度扫掠仍会拦截。真实动态绕行和 3 秒内重规划响应仍需实车验收。用纸箱记录受阻、规划器接收、新轨迹和恢复输出的时间。
 
