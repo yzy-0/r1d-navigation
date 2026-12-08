@@ -20,6 +20,17 @@ def single_cell(x, y, occupancy=100):
 
 
 class RotationSweepTest(unittest.TestCase):
+    def test_reported_right_turn_clears_forward_cell(self):
+        position, yaw = (4.66291615, .47845375), -1.85529990
+        grid = single_cell(4.375, .175)
+        centers, radius = navigation_sweep(position, yaw, 0., -.24, 0.)
+        self.assertIsNone(sweep_obstacle(grid, centers, radius))
+
+    def test_turn_keeps_clearance_behind_the_axle(self):
+        for occupancy in (100, -1):
+            centers, radius = navigation_sweep((0., 0.), math.pi / 2, 0., .24, 0.)
+            self.assertIsNotNone(sweep_obstacle(single_cell(0., -.409, occupancy), centers, radius))
+
     def test_logged_turn_cell_outside_revised_envelope(self):
         grid = single_cell(.3666, .2396)
         for direction in (-1., 1.):
@@ -30,7 +41,7 @@ class RotationSweepTest(unittest.TestCase):
     def test_close_and_unknown_cells_still_block(self):
         centers, radius = navigation_sweep((0., 0.), 0., 0., .24, 0.)
         for occupancy in (100, -1):
-            self.assertIsNotNone(sweep_obstacle(single_cell(.40, 0., occupancy), centers, radius))
+            self.assertIsNotNone(sweep_obstacle(single_cell(.335, 0., occupancy), centers, radius))
 
     def test_translating_sweeps_keep_their_envelopes(self):
         self.assertTrue(math.isclose(navigation_sweep((0., 0.), 0., .10, .20, .30)[1], .3125))

@@ -2,8 +2,10 @@ import math
 from typing import NamedTuple, Optional
 
 
-# Allow for full rotation about the wheel axle, offset from base_link.
-NAV_IN_PLACE_RADIUS_M = .39
+# The R1-D URDF places the wheel axle behind base_link. The chassis and wheel
+# collision meshes fit within 0.323 m of the axle in the horizontal plane.
+NAV_WHEEL_AXLE_X_M = -.037284
+NAV_IN_PLACE_RADIUS_M = .35
 
 
 class SweepHit(NamedTuple):
@@ -59,7 +61,11 @@ def navigation_sweep(position, yaw, forward, angular, distance):
     """Sample the chassis center along a constant body-frame twist."""
     x, y = position
     if not forward:
-        return ((x, y),), NAV_IN_PLACE_RADIUS_M if angular else .30
+        if angular:
+            axle = (x + NAV_WHEEL_AXLE_X_M * math.cos(yaw),
+                    y + NAV_WHEEL_AXLE_X_M * math.sin(yaw))
+            return (axle,), NAV_IN_PLACE_RADIUS_M
+        return ((x, y),), .30
     body_radius = .45 if angular and abs(forward) <= .015 else .30
 
     steps = math.ceil(distance / .025)
