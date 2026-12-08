@@ -20,8 +20,8 @@ from std_msgs.msg import String
 
 from costmap_guard import navigation_sweep, obstacle_within_margin, static_clear, sweep_obstacle, turn_clear
 from r1d_path_tracker import (
-    CRUISE_MPS, GOAL_DISTANCE, GOAL_HEADING, MOVING_YAW_LIMIT, TURN_YAW_LIMIT,
-    ChassisPath, PathTracker, angle_delta,
+    CRUISE_MPS, GOAL_ALIGNMENT_EXIT_DISTANCE, GOAL_DISTANCE, GOAL_HEADING, MOVING_YAW_LIMIT,
+    TURN_YAW_LIMIT, ChassisPath, PathTracker, angle_delta,
 )
 
 COMMAND_TOPIC = '/r1d_g1/chassis_cmd'
@@ -640,7 +640,8 @@ class DriveGuard:
             self.moving_goal = stamp
             state = 'G1_DRIVING' if command.linear.x else 'G1_TURN_TO_TRACK'
             self.report(f'{state} goal=({target.x:.2f},{target.y:.2f})')
-        elif ((goal_distance <= GOAL_DISTANCE or (not endpoint and self.tracker.goal_alignment))
+        elif ((goal_distance <= GOAL_DISTANCE or
+               (not endpoint and self.tracker.goal_alignment and goal_distance <= GOAL_ALIGNMENT_EXIT_DISTANCE))
               and abs(angle_delta(final_yaw, yaw)) <= GOAL_HEADING
               and self.stationary(sensors['feedback'])):
             self.blocked_goal = stamp

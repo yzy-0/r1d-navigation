@@ -11,6 +11,7 @@ TURN_YAW_LIMIT = .24
 LATERAL_ACCEL_LIMIT = .025
 GOAL_DISTANCE = .12
 GOAL_ALIGNMENT_EXIT_DISTANCE = .18
+GOAL_ALIGNMENT_EXIT_S = .35
 GOAL_HEADING = .12
 TURN_START_ERROR = .80
 TURN_EXIT_ERROR = .28
@@ -86,6 +87,7 @@ class PathTracker:
         self.turn_heading = None
         self.aligned_pose_stamp = None
         self.goal_alignment = False
+        self.goal_outside_since = None
 
     def command(self, goal, trajectory, path, position, yaw, final_yaw, goal_distance, terminal,
                 pose_stamp=None):
@@ -94,10 +96,21 @@ class PathTracker:
             if self.identity is None or self.identity[0] != goal:
                 self.reset_turn()
                 self.goal_alignment = False
+                self.goal_outside_since = None
             self.identity, self.station = identity, None
 
-        if goal_distance > GOAL_ALIGNMENT_EXIT_DISTANCE:
+        if self.goal_alignment and goal_distance > GOAL_ALIGNMENT_EXIT_DISTANCE:
+            # A brief localization shift near the endpoint must not switch
+            # from final yaw alignment back to steering toward the path.
+            if pose_stamp is not None:
+                pose_time = pose_stamp.to_sec()
+                if self.goal_outside_since is None or pose_time < self.goal_outside_since:
+                    self.goal_outside_since = pose_time
+                if pose_time - self.goal_outside_since < GOAL_ALIGNMENT_EXIT_S:
+                    return 0., 0.
+            self.reset_turn()
             self.goal_alignment = False
+        self.goal_outside_since = None
         if terminal and goal_distance <= GOAL_DISTANCE and not self.goal_alignment:
             self.reset_turn()
             self.goal_alignment = True

@@ -1,0 +1,46 @@
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "command" / "g1"))
+from r1d_path_tracker import PathTracker
+
+
+class PoseStamp(float):
+    def to_sec(self):
+        return float(self)
+
+
+class PathTrackerTest(unittest.TestCase):
+    def setUp(self):
+        self.tracker = PathTracker()
+        self.path = SimpleNamespace(length=4., lookahead=lambda *_: (3.8, (-.2, -.1)))
+
+    def command(self, distance, stamp, trajectory=401, goal=1, yaw=0., final_yaw=1.):
+        return self.tracker.command(goal, trajectory, self.path, (0., 0.), yaw, final_yaw,
+                                    distance, True, PoseStamp(stamp))
+
+    def test_distance_jitter_does_not_reverse_final_turn_after_a_replan(self):
+        self.assertGreater(self.command(.11, 1.)[1], 0.)
+        self.assertEqual(self.command(.19, 1.08, trajectory=402), (0., 0.))
+        self.assertEqual(self.command(.19, 1.08, trajectory=402), (0., 0.))
+        vx, wz = self.command(.16, 1.16, trajectory=402)
+        self.assertEqual(vx, 0.)
+        self.assertGreater(wz, 0.)
+
+    def test_sustained_distance_increase_releases_final_alignment(self):
+        self.command(.11, 1.)
+        self.assertEqual(self.command(.19, 1.08), (0., 0.))
+        self.assertEqual(self.command(.19, 1.24), (0., 0.))
+        self.assertLess(self.command(.19, 1.50)[1], 0.)
+        self.assertFalse(self.tracker.goal_alignment)
+
+    def test_new_goal_clears_final_alignment(self):
+        self.command(.11, 1.)
+        self.command(.19, 1.08, goal=2)
+        self.assertFalse(self.tracker.goal_alignment)
+
+
+if __name__ == "__main__":
+    unittest.main()
