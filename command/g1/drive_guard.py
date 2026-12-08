@@ -42,6 +42,9 @@ ANGULAR_ACCEL = .50
 NAV_SWEEP_DISTANCE_M = .30
 STRAIGHT_FORWARD_CLEARANCE_M = .85
 STRAIGHT_MAX_CORRECTION_HOLD_ERROR_M = .04
+STRAIGHT_PREFLIGHT_FRAMES = 3
+STRAIGHT_PREFLIGHT_SPAN_S = .60
+STRAIGHT_PREFLIGHT_TIMEOUT_S = 4.
 RETRY_SPEED_MPS = .10
 RETRY_SWEEP_MIN_M = .12
 REPLAN_CONFIRM_S = .35
@@ -334,7 +337,7 @@ class DriveGuard:
                     }
         return None
 
-    def check_straight_clearance(self, sensors, static, pose, command, straight):
+    def check_straight_clearance(self, sensors, static, pose, command, straight, *, phase='drive'):
         pose_stamp, position, yaw = pose
         grid = sensors['grid']
         feedback = sensors['feedback']
@@ -379,8 +382,10 @@ class DriveGuard:
             reason, hit = problem if problem is not None else ('steering correction held', original_hit)
             print('G1_STRAIGHT_SWEEP_DIAG ' + json.dumps({
                 'outcome': 'hold_correction' if correction_held else 'stop',
-                'reason': reason, 'ros_time_ns': now.to_nsec(), 'pose_stamp_ns': pose_stamp.to_nsec(),
-                'grid_stamp_ns': grid.header.stamp.to_nsec(), 'pose_xy_m': position, 'pose_yaw_rad': yaw,
+                'phase': phase, 'reason': reason, 'ros_time_ns': now.to_nsec(),
+                'pose_stamp_ns': pose_stamp.to_nsec(), 'grid_stamp_ns': grid.header.stamp.to_nsec(),
+                'cloud_stamp_ns': sensors['cloud'].header.stamp.to_nsec(),
+                'pose_xy_m': position, 'pose_yaw_rad': yaw,
                 'requested_vx_mps': command.linear.x, 'requested_wz_rad_s': command.angular.z,
                 'output_vx_mps': checked.linear.x if correction_held else 0., 'output_wz_rad_s': 0.,
                 'feedback_vx_mps': feedback.twist.linear.x, 'feedback_dds_wz_rad_s': feedback.twist.angular.z,
@@ -487,22 +492,43 @@ class DriveGuard:
               flush=True)
 
     def prepare_straight(self, distance):
-        if self.cutoff:
-            raise ValueError('straight run cancelled by /task/stop')
-        sensors = self.perception()
-        pose = self.local_state(sensors)
-        if not self.stationary(sensors['feedback']):
-            raise ValueError('chassis is moving at straight run start')
         static = self.samples['map'][1]
         resolution = static.info.resolution
         if static.header.frame_id != 'map' or not math.isfinite(resolution) or resolution <= 0.:
             raise ValueError('invalid static map')
-        straight = StraightRun(distance, pose, time.monotonic())
-        straight.check_route(static)
         command = Twist()
         command.linear.x = MAX_VX
-        self.check_straight_clearance(sensors, static, pose, command, straight)
-        return straight
+        deadline = time.monotonic() + STRAIGHT_PREFLIGHT_TIMEOUT_S
+        first_grid = last_grid = last_cloud = None
+        frames = 0
+        while not rospy.is_shutdown() and time.monotonic() < deadline:
+            if self.cutoff:
+                raise ValueError('straight run cancelled by /task/stop')
+            sensors = self.perception()
+            if not self.stationary(sensors['feedback']):
+                raise ValueError('chassis is moving during straight preflight')
+            grid_stamp = sensors['grid'].header.stamp
+            cloud_stamp = sensors['cloud'].header.stamp
+            if last_grid is not None and (grid_stamp <= last_grid or cloud_stamp <= last_cloud):
+                time.sleep(GUARD_LOOP_S)
+                continue
+            pose = self.local_state(sensors)
+            straight = StraightRun(distance, pose, time.monotonic())
+            self.check_straight_clearance(sensors, static, pose, command, straight, phase='preflight')
+            if first_grid is None:
+                first_grid = grid_stamp
+            last_grid, last_cloud = grid_stamp, cloud_stamp
+            frames += 1
+            span = (grid_stamp - first_grid).to_sec()
+            print(f'G1_STRAIGHT_PREFLIGHT_CLEAR frame={frames} span_s={span:.3f} '
+                  f'grid_stamp_ns={grid_stamp.to_nsec()} cloud_stamp_ns={cloud_stamp.to_nsec()} '
+                  f'pose_stamp_ns={pose[0].to_nsec()}', flush=True)
+            if frames >= STRAIGHT_PREFLIGHT_FRAMES and span >= STRAIGHT_PREFLIGHT_SPAN_S:
+                straight.check_route(static)
+                if self.cutoff or rospy.is_shutdown():
+                    raise ValueError('straight run cancelled during preflight')
+                return straight
+        raise ValueError(f'straight preflight timed out after {frames} clear costmap frames')
 
     def straight_command(self, straight):
         if self.cutoff:
