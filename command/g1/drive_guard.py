@@ -41,6 +41,7 @@ LINEAR_ACCEL = .35
 ANGULAR_ACCEL = .50
 NAV_SWEEP_DISTANCE_M = .30
 STRAIGHT_FORWARD_CLEARANCE_M = .85
+STRAIGHT_MAX_CORRECTION_HOLD_ERROR_M = .04
 RETRY_SPEED_MPS = .10
 RETRY_SWEEP_MIN_M = .12
 REPLAN_CONFIRM_S = .35
@@ -196,6 +197,7 @@ class DriveGuard:
         self.message = None
         self.last_sweep_log = {}
         self.pending_sweep_log = None
+        self.last_straight_correction_hold_log = None
         self.last_tracker_log = 0.
         self.previous_tracker_pose = None
         self.previous_tracker_command_sign = 0
@@ -332,7 +334,7 @@ class DriveGuard:
                     }
         return None
 
-    def check_straight_clearance(self, sensors, static, pose, command):
+    def check_straight_clearance(self, sensors, static, pose, command, straight):
         pose_stamp, position, yaw = pose
         grid = sensors['grid']
         feedback = sensors['feedback']
@@ -342,8 +344,22 @@ class DriveGuard:
         # swept arc as well as the longer forward obstacle corridor.
         problem = self.navigation_clearance_problem(grid, static, position, yaw,
                                                     command, feedback.twist, perception_age, straight=True)
+        original_hit = None
+        checked = command
+        corridor_distance = STRAIGHT_FORWARD_CLEARANCE_M - STRAIGHT_FRONT_M
+        if (problem is not None and command.linear.x > 0. and command.angular.z
+                and problem[1]['check'] == 'requested' and problem[1]['grid'] == 'local'
+                and problem[1]['hit_state'] == 'occupied'):
+            _, lateral, heading_error = straight.errors(position, yaw)
+            predicted_lateral = lateral + corridor_distance * math.sin(heading_error)
+            if max(abs(lateral), abs(predicted_lateral)) <= STRAIGHT_MAX_CORRECTION_HOLD_ERROR_M:
+                original_hit = problem[1]
+                checked = Twist()
+                checked.linear.x = command.linear.x
+                problem = self.navigation_clearance_problem(grid, static, position, yaw,
+                                                            checked, feedback.twist, perception_age, straight=True)
         if problem is None and (command.linear.x > 0. or abs(feedback.twist.linear.x) > .015):
-            hit = straight_sweep_obstacle(grid, position, yaw, STRAIGHT_FORWARD_CLEARANCE_M - STRAIGHT_FRONT_M)
+            hit = straight_sweep_obstacle(grid, position, yaw, corridor_distance)
             if hit is not None:
                 problem = ('obstacle within forward stopping clearance', {
                     'grid': 'local', 'check': 'forward_corridor', 'hit_xy_m': (hit.x, hit.y),
@@ -351,16 +367,27 @@ class DriveGuard:
                     'forward_clearance_m': STRAIGHT_FORWARD_CLEARANCE_M,
                     'footprint_half_width_m': STRAIGHT_HALF_WIDTH_M,
                 })
-        if problem is not None:
-            reason, hit = problem
+        monotonic = time.monotonic()
+        correction_held = original_hit is not None and problem is None
+        if (problem is not None or (correction_held and
+                (self.last_straight_correction_hold_log is None
+                 or monotonic - self.last_straight_correction_hold_log >= SWEEP_LOG_INTERVAL_S))):
+            reason, hit = problem if problem is not None else ('steering correction held', original_hit)
             print('G1_STRAIGHT_SWEEP_DIAG ' + json.dumps({
+                'outcome': 'hold_correction' if correction_held else 'stop',
                 'reason': reason, 'ros_time_ns': now.to_nsec(), 'pose_stamp_ns': pose_stamp.to_nsec(),
                 'grid_stamp_ns': grid.header.stamp.to_nsec(), 'pose_xy_m': position, 'pose_yaw_rad': yaw,
                 'requested_vx_mps': command.linear.x, 'requested_wz_rad_s': command.angular.z,
+                'output_vx_mps': checked.linear.x if correction_held else 0., 'output_wz_rad_s': 0.,
                 'feedback_vx_mps': feedback.twist.linear.x, 'feedback_dds_wz_rad_s': feedback.twist.angular.z,
+                'original_steering_hit': original_hit if problem is not None else None,
                 'hit': hit,
             }, separators=(',', ':')), flush=True)
+            if correction_held:
+                self.last_straight_correction_hold_log = monotonic
+        if problem is not None:
             raise ValueError(reason)
+        return checked
 
     def queue_sweep_log(self, outcome, stamp, trajectory, mode, route_occupied, position, yaw, now,
                         sensors, command, initial_hit, retry_command, retry_hit):
@@ -470,7 +497,7 @@ class DriveGuard:
         straight.check_route(static)
         command = Twist()
         command.linear.x = MAX_VX
-        self.check_straight_clearance(sensors, static, pose, command)
+        self.check_straight_clearance(sensors, static, pose, command, straight)
         return straight
 
     def straight_command(self, straight):
@@ -479,8 +506,7 @@ class DriveGuard:
         sensors = self.perception()
         pose = self.local_state(sensors)
         command = straight.command(pose, time.monotonic())
-        self.check_straight_clearance(sensors, self.samples['map'][1], pose, command)
-        return command
+        return self.check_straight_clearance(sensors, self.samples['map'][1], pose, command, straight)
 
     def report_straight_final(self, straight):
         try:
