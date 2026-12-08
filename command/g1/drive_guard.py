@@ -18,7 +18,10 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 
-from costmap_guard import navigation_sweep, obstacle_within_margin, static_clear, sweep_obstacle
+from costmap_guard import (
+    STRAIGHT_FRONT_M, STRAIGHT_HALF_WIDTH_M, navigation_sweep, static_clear,
+    straight_sweep_obstacle, sweep_obstacle,
+)
 from r1d_path_tracker import (
     CRUISE_MPS, GOAL_ALIGNMENT_EXIT_DISTANCE, GOAL_DISTANCE, GOAL_HEADING, MOVING_YAW_LIMIT,
     TURN_YAW_LIMIT, ChassisPath, PathTracker, angle_delta,
@@ -37,6 +40,7 @@ START_SETTLE_S = .18
 LINEAR_ACCEL = .35
 ANGULAR_ACCEL = .50
 NAV_SWEEP_DISTANCE_M = .30
+STRAIGHT_FORWARD_CLEARANCE_M = .85
 RETRY_SPEED_MPS = .10
 RETRY_SWEEP_MIN_M = .12
 REPLAN_CONFIRM_S = .35
@@ -133,15 +137,10 @@ class StraightRun:
         return c*dx + s*dy, -s*dx + c*dy, angle_delta(yaw, self.heading)
 
     def check_route(self, static):
-        c, s = self.direction
-        x, y = self.start
         # Include the footprint at both ends, and room to brake after the endpoint.
-        length = self.distance + .12
-        steps = math.ceil(length / .025)
-        for i in range(steps + 1):
-            station = length * i / steps
-            if not static_clear(static, x + c*station, y + s*station):
-                raise ValueError(f'straight route footprint blocked at {station:.2f} m')
+        hit = straight_sweep_obstacle(static, self.start, self.heading, self.distance + .12)
+        if hit is not None:
+            raise ValueError(f'straight route footprint intersects static grid at ({hit.x:.2f},{hit.y:.2f})')
 
     def command(self, pose, now):
         stamp, position, yaw = pose
@@ -291,8 +290,8 @@ class DriveGuard:
         return message.header.stamp, position, yaw_of(pose.orientation)
 
     def navigation_clearance_problem(self, grid, static, position, yaw, command, feedback,
-                                     perception_age=0., requested_minimum=NAV_SWEEP_DISTANCE_M):
-        if not static_clear(static, *position):
+                                     perception_age=0., requested_minimum=NAV_SWEEP_DISTANCE_M, *, straight=False):
+        if not straight and not static_clear(static, *position):
             return FOOTPRINT_OCCUPIED, {'grid': 'static', 'check': 'current_footprint'}
         measured_vx = feedback.linear.x if abs(feedback.linear.x) > .015 else 0.
         # The direct feedback node reports the DDS yaw sign on this chassis.
@@ -302,26 +301,34 @@ class DriveGuard:
             ('measured', measured_vx, measured_wz, 0.),
         )
         for kind, vx, wz, minimum in sweeps:
-            if not (vx or wz):
+            if not (vx or wz) and not (straight and kind == 'requested'):
                 continue
-            distance = stopping_sweep_distance(abs(vx), perception_age, minimum)
-            centers, radius = navigation_sweep(position, yaw, vx, wz, distance)
+            distance = stopping_sweep_distance(abs(vx), perception_age, minimum) if vx else 0.
+            use_rectangle = straight and (vx or not wz)
+            if not use_rectangle:
+                centers, radius = navigation_sweep(position, yaw, vx, wz, distance)
             for name, source in (('local', grid), ('static', static)):
-                hit = sweep_obstacle(source, centers, radius, details=True)
+                if use_rectangle:
+                    hit = straight_sweep_obstacle(source, position, yaw, math.copysign(distance, vx),
+                                                  wz / vx if vx else 0.)
+                else:
+                    hit = sweep_obstacle(source, centers, radius, details=True)
                 if hit is not None:
                     dx, dy = hit.x - position[0], hit.y - position[1]
                     c, s = math.cos(yaw), math.sin(yaw)
-                    arc_step = distance / (len(centers) - 1) if vx else 0.
+                    arc_step = distance / (len(centers) - 1) if vx and not use_rectangle else 0.
                     return f'chassis sweep intersects {name} grid at ({hit.x:.2f},{hit.y:.2f})', {
                         'check': kind, 'grid': name, 'grid_resolution_m': source.info.resolution,
                         'vx_mps': vx, 'wz_rad_s': wz, 'minimum_m': minimum,
                         'braking_distance_m': stopping_sweep_distance(abs(vx), perception_age, 0.),
-                        'sweep_distance_m': distance if vx else 0., 'sweep_radius_m': radius,
+                        'sweep_distance_m': distance,
+                        'sweep_radius_m': None if use_rectangle else radius,
+                        'footprint_half_width_m': STRAIGHT_HALF_WIDTH_M if use_rectangle else None,
                         'hit_xy_m': (hit.x, hit.y), 'hit_row_col': (hit.row, hit.col),
                         'hit_forward_m': c*dx + s*dy, 'hit_left_m': -s*dx + c*dy,
                         'hit_occupancy': hit.occupancy,
                         'hit_state': {None: 'out_of_map', -1: 'unknown', 100: 'occupied'}[hit.occupancy],
-                        'hit_overlap_at_m': arc_step * hit.center_index,
+                        'hit_overlap_at_m': None if use_rectangle else arc_step * hit.center_index,
                     }
         return None
 
@@ -334,11 +341,16 @@ class DriveGuard:
         # Straight tracking uses small steering corrections. Check the actual
         # swept arc as well as the longer forward obstacle corridor.
         problem = self.navigation_clearance_problem(grid, static, position, yaw,
-                                                    command, feedback.twist, perception_age)
-        if (problem is None and (command.linear.x > 0. or abs(feedback.twist.linear.x) > .015)
-                and obstacle_within_margin(grid, *position, yaw)):
-            problem = ('obstacle within forward stopping clearance',
-                       {'grid': 'local', 'check': 'forward_corridor'})
+                                                    command, feedback.twist, perception_age, straight=True)
+        if problem is None and (command.linear.x > 0. or abs(feedback.twist.linear.x) > .015):
+            hit = straight_sweep_obstacle(grid, position, yaw, STRAIGHT_FORWARD_CLEARANCE_M - STRAIGHT_FRONT_M)
+            if hit is not None:
+                problem = ('obstacle within forward stopping clearance', {
+                    'grid': 'local', 'check': 'forward_corridor', 'hit_xy_m': (hit.x, hit.y),
+                    'hit_row_col': (hit.row, hit.col), 'hit_occupancy': hit.occupancy,
+                    'forward_clearance_m': STRAIGHT_FORWARD_CLEARANCE_M,
+                    'footprint_half_width_m': STRAIGHT_HALF_WIDTH_M,
+                })
         if problem is not None:
             reason, hit = problem
             print('G1_STRAIGHT_SWEEP_DIAG ' + json.dumps({

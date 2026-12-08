@@ -6,6 +6,11 @@ from typing import NamedTuple, Optional
 # collision meshes fit within 0.323 m of the axle in the horizontal plane.
 NAV_WHEEL_AXLE_X_M = -.037284
 NAV_IN_PLACE_RADIUS_M = .35
+# The URDF chassis and wheels occupy x=[-.303, .228] and |y|<=.243 m.
+# Include approximately 3 cm on each side of the stock chassis.
+STRAIGHT_REAR_M = .335
+STRAIGHT_FRONT_M = .260
+STRAIGHT_HALF_WIDTH_M = .275
 
 
 class SweepHit(NamedTuple):
@@ -55,6 +60,71 @@ def turn_clear(grid, x, y):
     return all(cell(grid, x + i*resolution, y + j*resolution) not in (-1, 100)
                for i in range(-extent, extent + 1) for j in range(-extent, extent + 1)
                if math.hypot(i, j)*resolution <= .45)
+
+
+def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0.):
+    """Check occupied cell squares against the padded chassis along the arc."""
+    info = grid.info
+    res = info.resolution
+    if not math.isfinite(res) or res <= 0.:
+        raise ValueError('invalid sweep grid resolution')
+    origin = info.origin.position
+    half_cell = res / 2.
+    length = (STRAIGHT_FRONT_M + STRAIGHT_REAR_M) / 2.
+    body_center = (STRAIGHT_FRONT_M - STRAIGHT_REAR_M) / 2.
+    x, y = position
+    if curvature:
+        turn = abs(distance * curvature)
+        steps = max(1, math.ceil(abs(distance) / .025), math.ceil(turn / .04))
+        # Bound the motion of every corner between adjacent samples.
+        reach = math.hypot(max(STRAIGHT_FRONT_M, STRAIGHT_REAR_M) + abs(NAV_WHEEL_AXLE_X_M),
+                           STRAIGHT_HALF_WIDTH_M)
+        pad = (abs(distance) + turn * reach) / (2. * steps)
+        axle_x = x + NAV_WHEEL_AXLE_X_M * math.cos(yaw)
+        axle_y = y + NAV_WHEEL_AXLE_X_M * math.sin(yaw)
+        poses = []
+        for index in range(steps + 1):
+            arc = distance * index / steps
+            angle = arc * curvature
+            heading = yaw + angle
+            chord = arc if abs(angle) < 1e-6 else arc * math.sin(angle / 2.) / (angle / 2.)
+            offset = body_center - NAV_WHEEL_AXLE_X_M
+            poses.append((axle_x + chord * math.cos(yaw + angle / 2.) + offset * math.cos(heading),
+                          axle_y + chord * math.sin(yaw + angle / 2.) + offset * math.sin(heading),
+                          heading))
+        length += pad
+        width = STRAIGHT_HALF_WIDTH_M + pad
+    else:
+        # The union of a rectangle translated along its axis is a rectangle.
+        offset = body_center + distance / 2.
+        poses = [(x + offset * math.cos(yaw), y + offset * math.sin(yaw), yaw)]
+        length += abs(distance) / 2.
+        width = STRAIGHT_HALF_WIDTH_M
+
+    for index, (cx, cy, heading) in enumerate(poses):
+        c, s = math.cos(heading), math.sin(heading)
+        extent_x = abs(c)*length + abs(s)*width
+        extent_y = abs(s)*length + abs(c)*width
+        cell_extent = half_cell * (abs(c) + abs(s))
+        col_min = math.ceil((cx - extent_x - origin.x) / res) - 1
+        col_max = math.floor((cx + extent_x - origin.x) / res)
+        row_min = math.ceil((cy - extent_y - origin.y) / res) - 1
+        row_max = math.floor((cy + extent_y - origin.y) / res)
+        for row in range(row_min, row_max + 1):
+            y = origin.y + (row + .5) * res
+            for col in range(col_min, col_max + 1):
+                occupancy = None
+                if 0 <= col < info.width and 0 <= row < info.height:
+                    occupancy = grid.data[row * info.width + col]
+                    if occupancy not in (-1, 100):
+                        continue
+                x = origin.x + (col + .5) * res
+                dx, dy = x - cx, y - cy
+                if (abs(dx) <= extent_x + half_cell and abs(dy) <= extent_y + half_cell
+                        and abs(c*dx + s*dy) <= length + cell_extent
+                        and abs(-s*dx + c*dy) <= width + cell_extent):
+                    return SweepHit(x, y, row, col, occupancy, index)
+    return None
 
 
 def navigation_sweep(position, yaw, forward, angular, distance):

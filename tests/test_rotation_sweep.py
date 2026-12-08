@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "command"))
-from costmap_guard import navigation_sweep, sweep_obstacle
+from costmap_guard import navigation_sweep, straight_sweep_obstacle, sweep_obstacle
 
 
 def single_cell(x, y, occupancy=100):
@@ -46,3 +46,27 @@ class RotationSweepTest(unittest.TestCase):
     def test_translating_sweeps_keep_their_envelopes(self):
         self.assertTrue(math.isclose(navigation_sweep((0., 0.), 0., .10, .20, .30)[1], .3125))
         self.assertTrue(math.isclose(navigation_sweep((0., 0.), 0., .01, .20, .12)[1], .462))
+
+
+class StraightSweepTest(unittest.TestCase):
+    def test_reported_side_cells_clear_both_straight_checks(self):
+        for position, yaw, wz, cell_position in (
+            ((-3.33398462, 1.79346373), .89659712, .00829379, (-3.375, 2.275)),
+            ((-3.19773222, 1.97342244), .89541759, -.00054467, (-3.275, 2.425)),
+        ):
+            with self.subTest(cell=cell_position):
+                grid = single_cell(*cell_position)
+                self.assertIsNotNone(sweep_obstacle(grid, *navigation_sweep(position, yaw, .14, wz, .30)))
+                self.assertIsNone(straight_sweep_obstacle(grid, position, yaw, .30, wz / .14))
+                self.assertIsNone(straight_sweep_obstacle(grid, position, yaw, .59))
+
+    def test_occupied_and_unknown_cells_in_the_driving_strip_block(self):
+        for occupancy in (100, -1):
+            with self.subTest(occupancy=occupancy):
+                self.assertIsNotNone(straight_sweep_obstacle(single_cell(.78, 0., occupancy), (0., 0.), 0., .59))
+                self.assertIsNotNone(straight_sweep_obstacle(single_cell(.1, .29, occupancy), (0., 0.), 0., 0.))
+
+    def test_turning_sweep_checks_the_outside_corner(self):
+        grid = single_cell(.61, .32)
+        self.assertIsNone(straight_sweep_obstacle(grid, (0., 0.), 0., .5))
+        self.assertIsNotNone(straight_sweep_obstacle(grid, (0., 0.), 0., .5, .7))
