@@ -49,6 +49,16 @@ class RotationSweepTest(unittest.TestCase):
 
 
 class StraightSweepTest(unittest.TestCase):
+    def test_inspection_forward_clearance_follows_the_checked_correction(self):
+        position = (-1.5838401930149142, 3.9034832777150887)
+        yaw = .8656699880452919
+        side = single_cell(-1.575, 4.375)
+        curvature = -.006648424176534858 / .14
+        self.assertIsNotNone(straight_sweep_obstacle(side, position, yaw, .59))
+        self.assertIsNone(straight_sweep_obstacle(side, position, yaw, .59, curvature))
+        ahead = single_cell(position[0] + .76 * math.cos(yaw), position[1] + .76 * math.sin(yaw))
+        self.assertIsNotNone(straight_sweep_obstacle(ahead, position, yaw, .59, curvature))
+
     def test_latest_inspection_stop_allows_the_checked_heading_correction(self):
         position = (-1.5894996778525463, 3.891899481730822)
         yaw = .866949644380758

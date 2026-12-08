@@ -359,12 +359,16 @@ class DriveGuard:
                 problem = self.navigation_clearance_problem(grid, static, position, yaw,
                                                             checked, feedback.twist, perception_age, straight=True)
         if problem is None and (command.linear.x > 0. or abs(feedback.twist.linear.x) > .015):
-            hit = straight_sweep_obstacle(grid, position, yaw, corridor_distance)
+            # Use the command that passed the short sweep, including any
+            # correction hold. The measured braking sweep is checked above.
+            curvature = checked.angular.z / checked.linear.x if checked.linear.x else 0.
+            hit = straight_sweep_obstacle(grid, position, yaw, corridor_distance, curvature)
             if hit is not None:
                 problem = ('obstacle within forward stopping clearance', {
                     'grid': 'local', 'check': 'forward_corridor', 'hit_xy_m': (hit.x, hit.y),
                     'hit_row_col': (hit.row, hit.col), 'hit_occupancy': hit.occupancy,
                     'forward_clearance_m': STRAIGHT_FORWARD_CLEARANCE_M,
+                    'curvature_per_m': curvature,
                     'footprint_half_width_m': STRAIGHT_HALF_WIDTH_M,
                 })
         monotonic = time.monotonic()
