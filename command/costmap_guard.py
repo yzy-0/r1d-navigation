@@ -7,10 +7,10 @@ from typing import NamedTuple, Optional
 NAV_WHEEL_AXLE_X_M = -.037284
 NAV_IN_PLACE_RADIUS_M = .35
 # The URDF chassis and wheels occupy x=[-.303, .228] and |y|<=.243 m.
-# Include approximately 3 cm on each side of the stock chassis.
+# Include approximately 3 cm fore and aft and 2 cm on each side.
 STRAIGHT_REAR_M = .335
 STRAIGHT_FRONT_M = .260
-STRAIGHT_HALF_WIDTH_M = .275
+STRAIGHT_HALF_WIDTH_M = .264
 
 
 class SweepHit(NamedTuple):
@@ -76,10 +76,13 @@ def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0.):
     if curvature:
         turn = abs(distance * curvature)
         steps = max(1, math.ceil(abs(distance) / .025), math.ceil(turn / .04))
-        # Bound the motion of every corner between adjacent samples.
+        # Bound the corner motion between samples in the sampled body frame.
+        # The axle travels mostly along the longitudinal axis.
         reach = math.hypot(max(STRAIGHT_FRONT_M, STRAIGHT_REAR_M) + abs(NAV_WHEEL_AXLE_X_M),
                            STRAIGHT_HALF_WIDTH_M)
-        pad = (abs(distance) + turn * reach) / (2. * steps)
+        half_step = abs(distance) / (2. * steps)
+        half_turn = turn / (2. * steps)
+        corner_shift = reach * half_turn
         axle_x = x + NAV_WHEEL_AXLE_X_M * math.cos(yaw)
         axle_y = y + NAV_WHEEL_AXLE_X_M * math.sin(yaw)
         poses = []
@@ -92,8 +95,8 @@ def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0.):
             poses.append((axle_x + chord * math.cos(yaw + angle / 2.) + offset * math.cos(heading),
                           axle_y + chord * math.sin(yaw + angle / 2.) + offset * math.sin(heading),
                           heading))
-        length += pad
-        width = STRAIGHT_HALF_WIDTH_M + pad
+        length += half_step + corner_shift
+        width = STRAIGHT_HALF_WIDTH_M + half_step * half_turn + corner_shift
     else:
         # The union of a rectangle translated along its axis is a rectangle.
         offset = body_center + distance / 2.

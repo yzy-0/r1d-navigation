@@ -49,6 +49,13 @@ class RotationSweepTest(unittest.TestCase):
 
 
 class StraightSweepTest(unittest.TestCase):
+    def test_latest_inspection_stop_allows_the_checked_heading_correction(self):
+        position = (-1.5894996778525463, 3.891899481730822)
+        yaw = .866949644380758
+        grid = single_cell(-1.575, 4.375)
+        self.assertIsNone(straight_sweep_obstacle(grid, position, yaw, .30, -.01573760203901121 / .14))
+        self.assertIsNone(straight_sweep_obstacle(grid, position, yaw, .59))
+
     def test_reported_side_cells_clear_both_straight_checks(self):
         for position, yaw, wz, cell_position in (
             ((-3.33398462, 1.79346373), .89659712, .00829379, (-3.375, 2.275)),
@@ -64,7 +71,7 @@ class StraightSweepTest(unittest.TestCase):
         for occupancy in (100, -1):
             with self.subTest(occupancy=occupancy):
                 self.assertIsNotNone(straight_sweep_obstacle(single_cell(.78, 0., occupancy), (0., 0.), 0., .59))
-                self.assertIsNotNone(straight_sweep_obstacle(single_cell(.1, .29, occupancy), (0., 0.), 0., 0.))
+                self.assertIsNotNone(straight_sweep_obstacle(single_cell(.1, .28, occupancy), (0., 0.), 0., 0.))
 
     def test_turning_sweep_checks_the_outside_corner(self):
         grid = single_cell(.61, .32)
