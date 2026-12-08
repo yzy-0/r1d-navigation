@@ -561,18 +561,35 @@ class DriveGuard:
         clearance = self.navigation_clearance_problem(sensors['grid'], static, position, yaw,
                                                       command, feedback, perception_age)
         problem = None
+        turn_heading = None
         if clearance is not None:
             problem, hit = clearance
             reduced = reduced_clearance = None
-            if command.linear.x > RETRY_SPEED_MPS:
+            outcome = 'hold'
+            local_forward_hit = (command.linear.x > 0. and hit.get('check') == 'requested'
+                                 and hit.get('grid') == 'local' and hit.get('hit_state') == 'occupied')
+            if local_forward_hit and not endpoint and self.stationary(sensors['feedback']):
+                alignment = self.tracker.path_alignment(path, position, yaw)
+                if alignment is not None:
+                    heading, turn_rate = alignment
+                    turn = Twist()
+                    turn.angular.z = turn_rate
+                    if self.navigation_clearance_problem(sensors['grid'], static, position, yaw,
+                                                         turn, feedback, perception_age) is None:
+                        reduced = turn
+                        turn_heading = heading
+                        outcome = 'turn_clear'
+            if reduced is None and (command.linear.x > RETRY_SPEED_MPS
+                                    or (local_forward_hit and command.angular.z)):
                 reduced = Twist()
-                reduced.linear.x = RETRY_SPEED_MPS
-                reduced.angular.z = RETRY_SPEED_MPS * command.angular.z / command.linear.x
+                reduced.linear.x = min(command.linear.x, RETRY_SPEED_MPS)
+                reduced.angular.z = reduced.linear.x * command.angular.z / command.linear.x
                 reduced_clearance = self.navigation_clearance_problem(
                     sensors['grid'], static, position, yaw, reduced, feedback, perception_age,
                     requested_minimum=RETRY_SWEEP_MIN_M)
+                if reduced_clearance is None:
+                    outcome = 'retry_clear'
             retry_clear = reduced is not None and reduced_clearance is None
-            outcome = 'retry_clear' if retry_clear else 'hold'
             if problem == FOOTPRINT_OCCUPIED:
                 outcome = 'stop_static_footprint'
             self.queue_sweep_log(outcome, stamp, trajectory, controller.get('mode'),
@@ -615,6 +632,10 @@ class DriveGuard:
                 return Twist()
             self.obstacle_hold = self.recovery_grid = None
             self.report(f'G1_RESUME goal_stamp={stamp} traj_id={trajectory}')
+        if turn_heading is not None:
+            self.tracker.start_path_turn(turn_heading, yaw)
+            print(f'G1_TURN_AFTER_SWEEP goal_stamp={stamp} traj_id={trajectory} '
+                  f'wz_rad_s={command.angular.z:.3f}', flush=True)
         if command.linear.x or command.angular.z:
             self.moving_goal = stamp
             state = 'G1_DRIVING' if command.linear.x else 'G1_TURN_TO_TRACK'

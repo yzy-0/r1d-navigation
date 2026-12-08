@@ -116,8 +116,7 @@ class PathTracker:
         heading = math.atan2(dy, dx)
         error = angle_delta(heading, yaw)
         if self.turn_heading is None and abs(error) > TURN_START_ERROR:
-            self.turn_heading = heading
-            self.turn_sign = math.copysign(1., error)
+            self.start_path_turn(heading, yaw)
         if self.turn_heading is not None:
             locked_error = angle_delta(self.turn_heading, yaw)
             if abs(locked_error) > TURN_EXIT_ERROR:
@@ -142,6 +141,25 @@ class PathTracker:
             speed = min(speed, MOVING_YAW_LIMIT / abs(curvature),
                         math.sqrt(LATERAL_ACCEL_LIMIT / abs(curvature)))
         return speed, speed * curvature
+
+    def path_alignment(self, path, position, yaw):
+        target = path.lookahead(position, self.station)
+        if target is None:
+            return None
+        _, (x, y) = target
+        heading = math.atan2(y - position[1], x - position[0])
+        error = angle_delta(heading, yaw)
+        if abs(error) <= TURN_EXIT_ERROR:
+            return None
+        return heading, self.path_turn_rate(error)
+
+    @staticmethod
+    def path_turn_rate(error):
+        return math.copysign(min(TURN_YAW_LIMIT, max(.10, .70 * abs(error))), error)
+
+    def start_path_turn(self, heading, yaw):
+        self.turn_heading = heading
+        self.turn_sign = math.copysign(1., angle_delta(heading, yaw))
 
     def reset_turn(self):
         self.turn_sign = 0.
