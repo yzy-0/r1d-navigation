@@ -4,12 +4,12 @@ if [[ "${1:-}" == --check ]]; then
   mode=check
   shift
 fi
-if [[ $# -ne 0 && ( $# -ne 2 || "$1" != --straight ) ]]; then
-  echo 'Usage: 6drive.sh [--check] [--straight DISTANCE_M]' >&2
-  exit 2
-fi
+case "$#:${1:-}" in
+  0:|2:--straight|3:--edge) ;;
+  *) echo 'Usage: 6drive.sh [--check] [--straight DISTANCE_M | --edge MAP_X MAP_Y]' >&2; exit 2 ;;
+esac
 source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
-if [[ "${1:-}" != --straight ]]; then
+if [[ $# -eq 0 ]]; then
   source "$G1_BUILD/pp_devel/setup.bash" --extend
 fi
 source "$ROOT/bridge_ws/devel/setup.bash" --extend

@@ -39,6 +39,8 @@ bash ~/ros_pkg_r1d/command/g1/6drive.sh
 
 ## 验收与排查
 
+首段贴边检测使用 `6drive.sh --check --edge MAP_X MAP_Y` 静态预检，正式启动去掉 `--check`。将检测物置于车身左侧，目标坐标用于投影确定沿箱面的停车位置。起步用连续箱面观测核对间距和航向，允许带小幅转向低速起步。走行时参考车身外沿到箱面 **0.10–0.20 m** 的间距，短时缺测减速，连续失去有效箱面时停车。`G1_EDGE_DIAG` 记录间距、航向误差、点云时间与剩余距离。`G1_EDGE_SUCCEEDED` 表示到点并确认停车。
+
 直行起步前至少核对三组持续更新的局部栅格和点云，首末栅格时间戳至少相隔 **0.60 s**。`G1_STRAIGHT_PREFLIGHT_CLEAR` 记录每次通过的时间戳，`G1_STRAIGHT_SWEEP_DIAG` 的 `phase` 标明停车判定发生在预检还是走行期间。
 
 在 `~/ros_pkg_r1d/bags/r1d-g1-drive.*/drive.log` 检查 `G1_TRACKER_DIAG` 和 `G1_SWEEP_DIAG`。跟踪诊断在状态切换、轨迹变化或发布的角速度反向时立即记录，转向及距目标 **0.50 m** 内约每 **0.20 s** 采样，其余跟踪阶段约每秒采样。记录包含目标与锁定航向误差、跟踪器请求、保护输出、实际发布指令、DDS 反馈及定位推算的角速度。扫掠诊断记录占用格、低速或转向复核和最终输出速度。`G1_REPLAN_REQUEST`、`G1_REPLAN_BLOCKED`、`G1_RESUME` 及局部规划器的 `[R1D_GUARD_REPLAN] accepted` 可按轨迹编号核对。

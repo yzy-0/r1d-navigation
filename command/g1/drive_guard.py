@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate G1 preview commands before sending them to the R1-D chassis."""
 import argparse
+from collections import deque
 import json
 import math
 import os
@@ -13,8 +14,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import rosgraph
 import rospy
+import numpy as np
 from geometry_msgs.msg import PoseStamped, Twist, TwistStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
+from sensor_msgs import point_cloud2
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 
@@ -22,6 +25,7 @@ from costmap_guard import (
     STRAIGHT_FRONT_M, STRAIGHT_HALF_WIDTH_M, navigation_sweep, static_clear,
     straight_sweep_obstacle, sweep_obstacle,
 )
+from edge_follow import EdgeRun, fit_surface
 from r1d_path_tracker import (
     CRUISE_MPS, GOAL_ALIGNMENT_EXIT_DISTANCE, GOAL_DISTANCE, GOAL_HEADING, MOVING_YAW_LIMIT,
     TURN_YAW_LIMIT, ChassisPath, PathTracker, angle_delta,
@@ -180,7 +184,7 @@ class StalePose(ValueError):
 
 
 class DriveGuard:
-    def __init__(self, straight=False):
+    def __init__(self, straight=False, edge=False):
         self.samples = {}
         self.goal = None
         self.cutoff = 0
@@ -211,6 +215,11 @@ class DriveGuard:
         self.output = rospy.Publisher(COMMAND_TOPIC, Twist, queue_size=1, tcp_nodelay=True)
         self.replan_output = None if straight else rospy.Publisher(REPLAN_TOPIC, String, queue_size=1)
         self.subscribers = []
+        if edge:
+            self.edge_poses = deque(maxlen=32)
+            self.edge_cloud_stamp = None
+            self.edge_surface = None
+            self.edge_log_at = 0.
         topics = (
             ('pose', '/r1d_calibrated/odom', Odometry),
             ('grid', '/r1d_g1_guard/costmap/costmap', OccupancyGrid),
@@ -223,6 +232,9 @@ class DriveGuard:
         for key, topic, cls in topics:
             self.subscribers.append(rospy.Subscriber(topic, cls, self.receive, key, queue_size=1,
                                                      tcp_nodelay=True))
+        if edge:
+            self.subscribers.append(rospy.Subscriber('/lio/cloud_world', PointCloud2, self.receive,
+                                                     'edge_cloud', queue_size=1, buff_size=2**20))
         self.subscribers.append(rospy.Subscriber('/move_base_simple/goal', PoseStamped,
                                                  self.accept_goal, queue_size=1, tcp_nodelay=True))
         self.subscribers.append(rospy.Subscriber('/task/stop', rospy.AnyMsg, self.stop, queue_size=1))
@@ -233,6 +245,8 @@ class DriveGuard:
                                                      queue_size=2, tcp_nodelay=True))
 
     def receive(self, message, key):
+        if key == 'pose' and hasattr(self, 'edge_poses'):
+            self.edge_poses.append(message)
         self.samples[key] = (time.monotonic(), message)
 
     def receive_trajectory(self, message):
@@ -350,7 +364,13 @@ class DriveGuard:
         original_hit = None
         checked = command
         corridor_distance = STRAIGHT_FORWARD_CLEARANCE_M - STRAIGHT_FRONT_M
-        if (problem is not None and command.linear.x > 0. and command.angular.z
+        if isinstance(straight, EdgeRun):
+            # Look only as far as the remaining segment and its braking
+            # allowance. Requested and measured sweeps still run independently.
+            brake = stopping_sweep_distance(max(abs(command.linear.x), abs(feedback.twist.linear.x)),
+                                            perception_age, NAV_SWEEP_DISTANCE_M)
+            corridor_distance = min(corridor_distance, max(brake, straight.remaining(position) + .12))
+        if (isinstance(straight, StraightRun) and problem is not None and command.linear.x > 0. and command.angular.z
                 and problem[1]['check'] == 'requested' and problem[1]['grid'] == 'local'
                 and problem[1]['hit_state'] == 'occupied'):
             _, lateral, heading_error = straight.errors(position, yaw)
@@ -370,7 +390,7 @@ class DriveGuard:
                 problem = ('obstacle within forward stopping clearance', {
                     'grid': 'local', 'check': 'forward_corridor', 'hit_xy_m': (hit.x, hit.y),
                     'hit_row_col': (hit.row, hit.col), 'hit_occupancy': hit.occupancy,
-                    'forward_clearance_m': STRAIGHT_FORWARD_CLEARANCE_M,
+                    'forward_clearance_m': corridor_distance + STRAIGHT_FRONT_M,
                     'curvature_per_m': curvature,
                     'footprint_half_width_m': STRAIGHT_HALF_WIDTH_M,
                 })
@@ -491,7 +511,32 @@ class DriveGuard:
         print(f'G1_REPLAN_REQUEST goal_stamp={stamp} traj_id={trajectory} elapsed_s={blocked_s:.2f}',
               flush=True)
 
-    def prepare_straight(self, distance):
+    def update_edge_surface(self):
+        sample = self.samples.get('edge_cloud')
+        if sample is None:
+            return
+        _, cloud = sample
+        stamp = cloud.header.stamp
+        if cloud.header.frame_id != 'map' or stamp.is_zero() or (
+                self.edge_cloud_stamp is not None and stamp <= self.edge_cloud_stamp):
+            return
+        if not -.08 <= (rospy.Time.now() - stamp).to_sec() <= SENSORS['cloud']:
+            return
+        # The calibrated base pose preserves the LIO scan timestamp.
+        matched = next((pose for pose in reversed(self.edge_poses.copy())
+                        if pose.header.stamp == stamp and pose.header.frame_id == 'map'), None)
+        if matched is None:
+            return
+        self.edge_cloud_stamp = stamp
+        base = matched.pose.pose
+        points = np.asarray(list(point_cloud2.read_points(
+            cloud, field_names=('x', 'y', 'z'), skip_nans=True)), dtype=float).reshape(-1, 3)
+        surface = fit_surface(points, (base.position.x, base.position.y), yaw_of(base.orientation),
+                              base.position.z, stamp.to_sec(), self.edge_surface)
+        if surface is not None:
+            self.edge_surface = surface
+
+    def prepare_straight(self, distance, edge_target=None):
         static = self.samples['map'][1]
         resolution = static.info.resolution
         if static.header.frame_id != 'map' or not math.isfinite(resolution) or resolution <= 0.:
@@ -499,7 +544,7 @@ class DriveGuard:
         command = Twist()
         command.linear.x = MAX_VX
         deadline = time.monotonic() + STRAIGHT_PREFLIGHT_TIMEOUT_S
-        first_grid = last_grid = last_cloud = None
+        first_grid = last_grid = last_cloud = last_surface_stamp = None
         frames = 0
         while not rospy.is_shutdown() and time.monotonic() < deadline:
             if self.cutoff:
@@ -513,7 +558,16 @@ class DriveGuard:
                 time.sleep(GUARD_LOOP_S)
                 continue
             pose = self.local_state(sensors)
-            straight = StraightRun(distance, pose, time.monotonic())
+            if edge_target is None:
+                straight = StraightRun(distance, pose, time.monotonic())
+            else:
+                self.update_edge_surface()
+                if self.edge_surface is None or self.edge_surface.stamp == last_surface_stamp:
+                    time.sleep(GUARD_LOOP_S)
+                    continue
+                straight = EdgeRun(edge_target, pose, self.edge_surface, time.monotonic())
+                command = self.edge_command(straight, pose, 'preflight')
+                last_surface_stamp = self.edge_surface.stamp
             self.check_straight_clearance(sensors, static, pose, command, straight, phase='preflight')
             if first_grid is None:
                 first_grid = grid_stamp
@@ -524,7 +578,8 @@ class DriveGuard:
                   f'grid_stamp_ns={grid_stamp.to_nsec()} cloud_stamp_ns={cloud_stamp.to_nsec()} '
                   f'pose_stamp_ns={pose[0].to_nsec()}', flush=True)
             if frames >= STRAIGHT_PREFLIGHT_FRAMES and span >= STRAIGHT_PREFLIGHT_SPAN_S:
-                straight.check_route(static)
+                if edge_target is None:
+                    straight.check_route(static)
                 if self.cutoff or rospy.is_shutdown():
                     raise ValueError('straight run cancelled during preflight')
                 return straight
@@ -535,8 +590,31 @@ class DriveGuard:
             raise ValueError('straight run cancelled by /task/stop')
         sensors = self.perception()
         pose = self.local_state(sensors)
-        command = straight.command(pose, time.monotonic())
+        command = (straight.command(pose, time.monotonic()) if isinstance(straight, StraightRun)
+                   else self.edge_command(straight, pose, 'drive'))
         return self.check_straight_clearance(sensors, self.samples['map'][1], pose, command, straight)
+
+    def edge_command(self, run, pose, phase):
+        if phase == 'drive':
+            self.update_edge_surface()
+        surface = self.edge_surface
+        stamp, position, yaw = pose
+        now = time.monotonic()
+        try:
+            command = Twist()
+            command.linear.x, command.angular.z = run.motion(pose, surface, now, rospy.Time.now().to_sec())
+        except ValueError as exc:
+            print(f'G1_EDGE_DIAG phase={phase} stop={exc}', flush=True)
+            raise
+        if phase == 'preflight' or now - self.edge_log_at >= .5:
+            self.edge_log_at = now
+            print(f'G1_EDGE_DIAG phase={phase} gap_m={surface.gap(position, yaw):.3f} '
+                  f'heading_error_rad={angle_delta(surface.yaw, yaw):.3f} '
+                  f'remaining_m={run.remaining(position):.3f} vx_mps={command.linear.x:.3f} '
+                  f'wz_rad_s={command.angular.z:.3f} pose_stamp_ns={stamp.to_nsec()} '
+                  f'surface_stamp_s={surface.stamp:.6f} '
+                  f'surface_age_s={rospy.Time.now().to_sec() - surface.stamp:.3f}', flush=True)
+        return command
 
     def report_straight_final(self, straight):
         try:
@@ -546,7 +624,13 @@ class DriveGuard:
             position = (pose.position.x, pose.position.y)
             if not -.08 <= age <= SENSORS['pose'] or not all(map(math.isfinite, position)):
                 raise ValueError('invalid final pose')
-            station, lateral, heading = straight.errors(position, yaw_of(pose.orientation))
+            yaw = yaw_of(pose.orientation)
+            if isinstance(straight, EdgeRun):
+                remaining = straight.remaining(position)
+                print(f'G1_EDGE_FINAL xy=({position[0]:.3f},{position[1]:.3f}) '
+                      f'forward_m={straight.distance-remaining:.3f} remaining_m={remaining:.3f}', flush=True)
+                return abs(remaining) <= .10
+            station, lateral, heading = straight.errors(position, yaw)
         except ValueError:
             print('G1_STRAIGHT_FINAL pose unavailable', flush=True)
             return False
@@ -885,13 +969,18 @@ def main():
     parser.add_argument('mode', choices=('drive', 'check'))
     parser.add_argument('bridge_path')
     parser.add_argument('run_directory')
-    parser.add_argument('--straight', type=straight_distance, metavar='DISTANCE_M')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--straight', type=straight_distance, metavar='DISTANCE_M')
+    mode.add_argument('--edge', nargs=2, type=float, metavar=('MAP_X', 'MAP_Y'))
     args = parser.parse_args()
-    is_straight = args.straight is not None
+    is_edge = args.edge is not None
+    if is_edge and not all(map(math.isfinite, args.edge)):
+        parser.error('--edge requires finite map coordinates')
+    is_straight = args.straight is not None or is_edge
     rospy.init_node('r1d_g1_drive_guard', disable_signals=True)
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
-    guard = DriveGuard(is_straight)
+    guard = DriveGuard(is_straight, edge=is_edge)
     ramp = NavigationRamp()
     bridge = None
     straight = None
@@ -904,8 +993,9 @@ def main():
         if args.mode == 'check':
             guard.check_command_channels(is_straight)
             if is_straight:
-                guard.prepare_straight(args.straight)
-            print('G1_STRAIGHT_CHECK_OK' if is_straight else 'G1_DRIVE_CHECK_OK', flush=True)
+                guard.prepare_straight(args.straight, args.edge)
+            print('G1_EDGE_CHECK_OK' if is_edge else
+                  'G1_STRAIGHT_CHECK_OK' if is_straight else 'G1_DRIVE_CHECK_OK', flush=True)
             return 0
         bridge = guard.attach(args.bridge_path, args.run_directory, is_straight)
         deadline = time.monotonic() + 4.
@@ -914,9 +1004,10 @@ def main():
                 raise RuntimeError('chassis bridge connection failed')
             time.sleep(.04)
         if is_straight:
-            straight = guard.prepare_straight(args.straight)
+            straight = guard.prepare_straight(args.straight, args.edge)
             x, y = straight.start
-            print(f'G1_STRAIGHT_START distance_m={args.straight:.2f} base=({x:.3f},{y:.3f}) '
+            start_label = 'G1_EDGE_START' if is_edge else 'G1_STRAIGHT_START'
+            print(f'{start_label} distance_m={straight.distance:.2f} base=({x:.3f},{y:.3f}) '
                   f'yaw_rad={straight.heading:.3f}', flush=True)
         else:
             guard.cutoff = rospy.Time.now().to_nsec()
@@ -945,7 +1036,8 @@ def main():
     except KeyboardInterrupt:
         return 130
     except (RuntimeError, OSError, ValueError) as exc:
-        print('G1_STRAIGHT_ABORT' if is_straight else 'G1_DRIVE_EXIT', exc, flush=True)
+        print('G1_EDGE_ABORT' if is_edge else 'G1_STRAIGHT_ABORT' if is_straight else 'G1_DRIVE_EXIT',
+              exc, flush=True)
         return 1
     finally:
         if bridge is not None:
@@ -962,7 +1054,7 @@ def main():
         if not final_within_tolerance:
             print('G1_STRAIGHT_OUTSIDE_TOLERANCE', flush=True)
             return 1
-        print('G1_STRAIGHT_SUCCEEDED', flush=True)
+        print('G1_EDGE_SUCCEEDED' if is_edge else 'G1_STRAIGHT_SUCCEEDED', flush=True)
     return 0
 
 
