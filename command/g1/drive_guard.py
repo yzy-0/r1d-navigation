@@ -18,7 +18,7 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 
-from costmap_guard import navigation_sweep, obstacle_within_margin, static_clear, sweep_obstacle, turn_clear
+from costmap_guard import navigation_sweep, obstacle_within_margin, static_clear, sweep_obstacle
 from r1d_path_tracker import (
     CRUISE_MPS, GOAL_ALIGNMENT_EXIT_DISTANCE, GOAL_DISTANCE, GOAL_HEADING, MOVING_YAW_LIMIT,
     TURN_YAW_LIMIT, ChassisPath, PathTracker, angle_delta,
@@ -290,17 +290,6 @@ class DriveGuard:
                              f'wz={feedback.angular.z:.3f}')
         return message.header.stamp, position, yaw_of(pose.orientation)
 
-    def clearance_problem(self, grid, static, position, yaw, vx, wz, measured_vx, forward_distance=.84):
-        if not static_clear(static, *position):
-            return FOOTPRINT_OCCUPIED
-        # Keep checking the forward corridor while the chassis is braking.
-        if ((vx > 0. or abs(measured_vx) > .015)
-                and obstacle_within_margin(grid, *position, yaw, forward_distance)):
-            return 'obstacle within forward stopping clearance'
-        if wz and (not turn_clear(grid, *position) or not turn_clear(static, *position)):
-            return 'obstacle within rotation clearance'
-        return None
-
     def navigation_clearance_problem(self, grid, static, position, yaw, command, feedback,
                                      perception_age=0., requested_minimum=NAV_SWEEP_DISTANCE_M):
         if not static_clear(static, *position):
@@ -335,6 +324,31 @@ class DriveGuard:
                         'hit_overlap_at_m': arc_step * hit.center_index,
                     }
         return None
+
+    def check_straight_clearance(self, sensors, static, pose, command):
+        pose_stamp, position, yaw = pose
+        grid = sensors['grid']
+        feedback = sensors['feedback']
+        now = rospy.Time.now()
+        perception_age = max((now - sensors[key].header.stamp).to_sec() for key in ('grid', 'cloud'))
+        # Straight tracking uses small steering corrections. Check the actual
+        # swept arc as well as the longer forward obstacle corridor.
+        problem = self.navigation_clearance_problem(grid, static, position, yaw,
+                                                    command, feedback.twist, perception_age)
+        if (problem is None and (command.linear.x > 0. or abs(feedback.twist.linear.x) > .015)
+                and obstacle_within_margin(grid, *position, yaw)):
+            problem = ('obstacle within forward stopping clearance',
+                       {'grid': 'local', 'check': 'forward_corridor'})
+        if problem is not None:
+            reason, hit = problem
+            print('G1_STRAIGHT_SWEEP_DIAG ' + json.dumps({
+                'reason': reason, 'ros_time_ns': now.to_nsec(), 'pose_stamp_ns': pose_stamp.to_nsec(),
+                'grid_stamp_ns': grid.header.stamp.to_nsec(), 'pose_xy_m': position, 'pose_yaw_rad': yaw,
+                'requested_vx_mps': command.linear.x, 'requested_wz_rad_s': command.angular.z,
+                'feedback_vx_mps': feedback.twist.linear.x, 'feedback_dds_wz_rad_s': feedback.twist.angular.z,
+                'hit': hit,
+            }, separators=(',', ':')), flush=True)
+            raise ValueError(reason)
 
     def queue_sweep_log(self, outcome, stamp, trajectory, mode, route_occupied, position, yaw, now,
                         sensors, command, initial_hit, retry_command, retry_hit):
@@ -442,11 +456,9 @@ class DriveGuard:
             raise ValueError('invalid static map')
         straight = StraightRun(distance, pose, time.monotonic())
         straight.check_route(static)
-        _, position, yaw = pose
-        problem = self.clearance_problem(sensors['grid'], static, position, yaw, MAX_VX, 0.,
-                                         sensors['feedback'].twist.linear.x)
-        if problem:
-            raise ValueError(problem)
+        command = Twist()
+        command.linear.x = MAX_VX
+        self.check_straight_clearance(sensors, static, pose, command)
         return straight
 
     def straight_command(self, straight):
@@ -455,13 +467,7 @@ class DriveGuard:
         sensors = self.perception()
         pose = self.local_state(sensors)
         command = straight.command(pose, time.monotonic())
-        if command.linear.x:
-            _, position, yaw = pose
-            problem = self.clearance_problem(sensors['grid'], self.samples['map'][1],
-                                             position, yaw, command.linear.x, command.angular.z,
-                                             sensors['feedback'].twist.linear.x)
-            if problem:
-                raise ValueError(problem)
+        self.check_straight_clearance(sensors, self.samples['map'][1], pose, command)
         return command
 
     def report_straight_final(self, straight):
