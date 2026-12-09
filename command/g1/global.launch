@@ -19,7 +19,9 @@
     <rosparam ns="global_costmap">
       global_frame: map
       robot_base_frame: base_link_calibrated
-      robot_radius: 0.35
+      # Match the padded chassis used by command/costmap_guard.py.
+      footprint: [[-0.335, -0.264], [0.260, -0.264], [0.260, 0.264], [-0.335, 0.264]]
+      footprint_padding: 0.0
       track_unknown_space: true
       transform_tolerance: 0.5
       update_frequency: 3.0
