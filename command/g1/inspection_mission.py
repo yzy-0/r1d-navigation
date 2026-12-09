@@ -23,6 +23,9 @@ LOOP_S = .035
 POSE_CHECK_S = 2.
 APPROACH_STALL_S = 5.
 APPROACH_LOCAL_END_GRACE_S = 1.25
+CORNER_FINISH_DISTANCE_M = .30
+CORNER_FINISH_SURFACE_AGE_S = 5.
+CORNER_FINISH_SPEED_MPS = .08
 
 
 def check_route(guard, boxes):
@@ -528,8 +531,8 @@ class InspectionMission:
         gap_to_line = float(np.median([item.distance(position) for item in observations]))
         return Surface(tuple(position + gap_to_line * normal), face_yaw, stamp)
 
-    def wait_for_surface(self, face, sensors):
-        if not self.fresh_surface(face):
+    def wait_for_surface(self, face, sensors, *, corner_finish=False):
+        if not corner_finish and not self.fresh_surface(face):
             self.hold('surface', 'waiting for fresh and consistent box face')
             return False
         if 'surface' in self.holds and not self.guard.stationary(sensors['feedback']):
@@ -635,6 +638,8 @@ class InspectionMission:
         wall_extent = None
         corner = None
         corner_face = None
+        last_corner_surface = None
+        finishing_corner = False
         next_heading = yaw + math.pi / 2.
         run = None
         epoch = self.pose_epoch
@@ -646,18 +651,45 @@ class InspectionMission:
                 observations.clear()
                 corners.clear()
                 surface = wall_extent = corner = run = None
+                corner_face = last_corner_surface = None
+                finishing_corner = False
                 epoch = self.pose_epoch
             _, position, _ = pose
             station = float((np.asarray(position) - start_corner) @ axis)
             seed = np.asarray(start_corner) + station * axis
             sample = self.scan()
             surface = self.observe_surface(observations, sample, seed, yaw, (-1.4, 2.5), pose, surface)
-            if not self.wait_for_surface(surface, sensors):
+            pose_time = rospy.Time.now().to_sec()
+            remaining = run.remaining(position) if corner is not None and run is not None else math.inf
+            near_corner = last_corner_surface is not None and remaining <= CORNER_FINISH_DISTANCE_M
+            if near_corner and surface is not None:
+                if (abs(angle_delta(surface.yaw, last_corner_surface.yaw)) > .17
+                        or abs(surface.distance(position) - last_corner_surface.distance(position)) > .12):
+                    surface = last_corner_surface
+                    observations.clear()
+
+            # The side panel can leave the fitting window just before an outside turn.
+            # Finish only against confirmed geometry while paired scans and the live grid are available.
+            corner_finish = False
+            if near_corner and not self.fresh_surface(surface) and self.last_scan_sample is not None:
+                scan_stamp = self.last_scan_sample[0]
+                gap = last_corner_surface.gap(position, pose[2])
+                corner_finish = (
+                    -.08 <= pose_time - scan_stamp <= self.settings.scan_grace_s
+                    and 0. <= pose_time - last_corner_surface.stamp <= CORNER_FINISH_SURFACE_AGE_S
+                    and self.settings.gap_min_m - .06 <= gap <= self.settings.gap_max_m + .15
+                    and abs(angle_delta(last_corner_surface.yaw, pose[2])) <= .20
+                )
+            if not self.wait_for_surface(surface, sensors, corner_finish=corner_finish):
                 wall_extent = None
                 corners.clear()
                 continue
+            if corner_finish and not finishing_corner:
+                print(f'G1_INSPECT_CORNER_FINISH phase={self.phase} remaining_m={remaining:.3f} '
+                      f'surface_age_s={pose_time - last_corner_surface.stamp:.3f}', flush=True)
+            finishing_corner = corner_finish
 
-            if sample is not None and surface.stamp == sample[0]:
+            if not corner_finish and sample is not None and surface.stamp == sample[0]:
                 stamp, origin, points = sample
                 support = supported_face_station(points, surface, position, axis, start_ahead=max(0., -station))
                 if support is not None:
@@ -714,6 +746,8 @@ class InspectionMission:
                                       f'edge_length_m={math.dist(start_corner, corner):.3f}', flush=True)
 
             if corner is not None:
+                if not corner_finish:
+                    last_corner_surface = surface
                 target = (outside_turn(corner, yaw, next_heading, self.settings.offset) if index < 2
                           else tuple(np.asarray(corner) - self.settings.offset * left(yaw)))
                 self.resume('corner')
@@ -738,9 +772,16 @@ class InspectionMission:
                 return corner, next_heading
 
             command = Twist()
-            command.linear.x, command.angular.z = run.motion(
-                pose, surface, now, rospy.Time.now().to_sec(),
-            )
+            if corner_finish:
+                surface = last_corner_surface
+                remaining = run.remaining(position)
+                heading_error = angle_delta(surface.yaw, pose[2])
+                command.linear.x = min(CORNER_FINISH_SPEED_MPS, self.settings.cruise_mps,
+                                       max(.045, .75 * remaining))
+                command.angular.z = max(-.08, min(.08, .75 * heading_error)) if abs(heading_error) > .025 else 0.
+                run.control_gap = surface.gap(position, pose[2])
+            else:
+                command.linear.x, command.angular.z = run.motion(pose, surface, now, pose_time)
             if corner is None:
                 command.linear.x = min(command.linear.x, max(0., run.remaining(position)))
             if now - last_log >= 1.:
@@ -752,7 +793,7 @@ class InspectionMission:
                       f'feedback_vx_mps={sensors["feedback"].twist.linear.x:.3f}', flush=True)
                 last_log = now
             self.send_checked(command, sensors, pose, face=surface,
-                              wall_end=None if wall_extent is None else wall_extent - station,
+                              wall_end=None if corner_finish or wall_extent is None else wall_extent - station,
                               box_corner=corner, corner_face=corner_face)
 
     def run(self, boxes):

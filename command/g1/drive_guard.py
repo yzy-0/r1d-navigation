@@ -229,6 +229,9 @@ class DriveGuard:
         self.previous_tracker_command_sign = 0
         self.previous_tracker_identity = None
         self.tracker_context = None
+        self.nav_execution = None
+        self.nav_controller = None
+        self.nav_wait_reason = None
         self.gear_vmax = 1.
         self.teleop_state = 'UNKNOWN'
         self.teleop_paused = False

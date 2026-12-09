@@ -22,6 +22,23 @@ from inspection import (
 
 
 class InspectionGeometryTest(unittest.TestCase):
+    def test_navigation_status_fields_exist_before_first_command_call(self):
+        root = Path(__file__).resolve().parents[1] / 'command' / 'g1'
+        tree = ast.parse((root / 'drive_guard.py').read_text(encoding='utf-8'))
+        drive_guard = next(node for node in tree.body
+                           if isinstance(node, ast.ClassDef) and node.name == 'DriveGuard')
+        initializer = next(node for node in drive_guard.body
+                           if isinstance(node, ast.FunctionDef) and node.name == '__init__')
+        initialized = {
+            target.attr
+            for node in ast.walk(initializer)
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+            and target.value.id == 'self'
+        }
+        self.assertTrue({'nav_execution', 'nav_controller', 'nav_wait_reason'} <= initialized)
+
     def test_inspection_keywords_match_drive_guard_local_state_api(self):
         root = Path(__file__).resolve().parents[1] / 'command' / 'g1'
         guard_tree = ast.parse((root / 'drive_guard.py').read_text(encoding='utf-8'))
@@ -291,6 +308,41 @@ class InspectionMissionTest(unittest.TestCase):
             box_corner=(0., 0.), corner_face=second,
         ))
         self.assertEqual(observed, [(True, False)])
+
+    def test_edge_finishes_at_confirmed_corner_during_face_fit_dropout(self):
+        target = 1.50 + self.mission.settings.offset
+        self.position = np.array((target - .32, -.50))
+        self.yaw = 0.
+        self.guard.edge_surface = Surface((0., 0.), 0., self.now)
+        box = Container('box', (0., -.50), ((0., 0.), (5., 0.), (5., 3.), (0., 3.)))
+        points = self.panel((0., 0.), (1.50, 0.))
+        last_face_at = self.now + .24
+
+        def scan():
+            if self.now - self.scan_time < .09:
+                return None
+            self.scan_time = self.now
+            self.mission.last_scan_sample = self.now, (*self.position, -.047), points
+            return self.mission.last_scan_sample
+
+        def observe(_observations, sample, _seed, _yaw, _span, _pose, previous):
+            if sample is not None and self.now <= last_face_at:
+                return Surface((0., 0.), 0., sample[0])
+            if self.now > last_face_at + 5.:
+                self.fail('inspection missed the confirmed corner during loss of the face fit')
+            return previous
+
+        self.mission.scan = scan
+        self.mission.observe_surface = observe
+        with patch.object(self.module, 'supported_face_station',
+                          side_effect=lambda *_args, **_kwargs: 1.50 - self.position[0]), \
+             patch.object(self.module, 'fit_face', return_value=None), \
+             patch.object(self.module, 'face_end', return_value=(1.50, 0.)):
+            corner, _ = self.mission.edge(box, 0, (0., 0.), 0.)
+
+        np.testing.assert_allclose(corner, (1.50, 0.))
+        self.assertTrue(any(vx > 0. for t, vx, _ in self.output if t > last_face_at + .65))
+        self.assertAlmostEqual(self.position[0], target, delta=.035)
 
     def test_three_edges_use_actual_corners_when_map_lengths_are_wrong(self):
         # Generate returns from visible panels and a background beyond them.
