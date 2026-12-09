@@ -6,6 +6,7 @@ L2 驱动 → Super-LIO 定位 → 底盘坐标系与障碍点云 → G1 全局�
 
 - 雷达安装记录以 `base_link` 为参考，现场提供的平移为 `(-133.184, -0.016, -47.115) mm`，pitch 为 `-30°`，roll 和 yaw 为 `0°`。这是装配测量。定位使用的 IMU 外参与变换方向见 [离线标定候选](../bridge/r1d_l2_extrinsics_candidate.yaml)，安装值和 IMU 外参应分别核对。
 - 定位输出 `/r1d_calibrated/odom`。局部规划输出 `/planning/bspline`，R1-D 实车命令发布到 `/r1d_g1/chassis_cmd`。
+- 现场验证表明，R1-D DDS 的 `angular.z` 正值对应物理右转，与 ROS 正偏航左转相反。`r1d_bridge` 下发前必须反转符号；`/r1d_feedback/twist` 保留 DDS 原始反馈符号，由底盘保护逻辑转换后再用于 ROS 运动判断。
 - 现场使用共用场地地图时，应将静态占据图、定位点云、初始位姿及 RViz 固定帧对齐到同一地图坐标系。新场地需要准备配套地图和初始位姿。
 
 ## 部署

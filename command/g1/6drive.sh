@@ -16,6 +16,8 @@ source "$ROOT/bridge_ws/devel/setup.bash" --extend
 require_master
 exec 9>"$RUNTIME/session.lock"
 flock -n 9 || { echo 'Another chassis navigation session is running.' >&2; exit 1; }
+exec 8>/tmp/r1d_g1_drive_session.lock
+flock -n 8 || { echo 'Another R1-D chassis navigation session is running.' >&2; exit 1; }
 
 bridge="$ROOT/bridge_ws/devel/lib/r1d_bridge/r1d_bridge"
 [[ -x "$bridge" ]] || { echo "Missing chassis bridge: $bridge" >&2; exit 2; }

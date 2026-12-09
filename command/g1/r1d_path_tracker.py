@@ -50,6 +50,7 @@ class ChassisPath:
         self.samples = sampled[keep]
         self.stations = np.r_[0., np.linalg.norm(np.diff(self.samples, axis=0), axis=1).cumsum()]
         self.length = float(self.stations[-1])
+        self.last_tracking_error = None
 
     def lookahead(self, position, previous_station):
         if self.length < .035:
@@ -67,6 +68,7 @@ class ChassisPath:
         fractions = np.clip(np.einsum('ij,ij->i', segments, offsets) / lengths**2, lower, upper)
         errors = np.linalg.norm(offsets - segments * fractions[:, None], axis=1)
         minimum = float(errors.min())
+        self.last_tracking_error = minimum
         if minimum > .40:
             return None
         # At a crossing, favor the earliest nearly equivalent projection.
@@ -150,7 +152,11 @@ class PathTracker:
             return command
         target = path.lookahead(position, self.station)
         if target is None:
-            self.record_diagnostic('NO_PATH_TARGET', goal_distance_m=goal_distance, yaw_rad=yaw)
+            self.record_diagnostic(
+                'NO_PATH_TARGET', goal_distance_m=goal_distance, yaw_rad=yaw,
+                path_length_m=path.length, path_station_m=self.station,
+                cross_track_error_m=path.last_tracking_error,
+            )
             return None
         station, (x, y) = target
         remaining = path.length - station

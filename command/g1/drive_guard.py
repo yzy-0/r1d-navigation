@@ -775,6 +775,18 @@ class DriveGuard:
         print(f'G1_REPLAN_REQUEST goal_stamp={stamp} traj_id={trajectory} elapsed_s={blocked_s:.2f}',
               flush=True)
 
+    def request_tracking_replan(self, stamp, key, boot, trajectory):
+        now = time.monotonic()
+        if now - self.last_replan_request < REPLAN_RETRY_S:
+            return
+        self.last_replan_request = now
+        self.replan_output.publish(String(data=json.dumps({
+            'goal_key': key, 'planner_boot_id': boot, 'traj_id': trajectory,
+            'source_monotonic_s': now,
+        })))
+        print(f'G1_REPLAN_REQUEST reason=TRACKING_WINDOW goal_stamp={stamp} '
+              f'traj_id={trajectory}', flush=True)
+
     def edge_scan(self):
         sample = self.samples.get('edge_cloud')
         if sample is None:
@@ -1110,6 +1122,7 @@ class DriveGuard:
         }
         if motion is None:
             self.nav_wait_reason = 'NO_PATH_TARGET'
+            self.request_tracking_replan(stamp, key, planner_boot, trajectory)
             self.report('G1_HOLD R1-D outside local trajectory tracking window')
             return Twist()
 
@@ -1299,7 +1312,10 @@ class DriveGuard:
         deadline = time.monotonic() + 1.35
         stationary_since = None
         while time.monotonic() < deadline and bridge.poll() is None:
-            self.output.publish(Twist())
+            try:
+                self.output.publish(Twist())
+            except rospy.ROSException:
+                break
             if verify:
                 try:
                     received, feedback = self.fresh('feedback', SENSORS['feedback'])
@@ -1354,6 +1370,15 @@ def main():
         boxes, settings = load_inspection(args.inspect) if inspection else ((), None)
     except (OSError, ValueError, TypeError) as exc:
         parser.error(str(exc))
+    try:
+        publishers, subscribers, _ = rosgraph.Master('/r1d_g1_drive_guard').getSystemState()
+    except rosgraph.MasterException as exc:
+        print(f'G1_DRIVE_EXIT cannot inspect ROS nodes: {exc}', file=sys.stderr, flush=True)
+        return 1
+    registered_nodes = {node for _, nodes in publishers + subscribers for node in nodes}
+    if '/r1d_g1_drive_guard' in registered_nodes:
+        print('G1_DRIVE_EXIT another R1-D drive guard is already active', file=sys.stderr, flush=True)
+        return 1
     rospy.init_node('r1d_g1_drive_guard', disable_signals=True)
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)

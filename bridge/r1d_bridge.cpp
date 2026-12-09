@@ -221,7 +221,9 @@ int main(int argc, char** argv) {
     out.linear().z(0.0);
     out.angular().x(0.0);
     out.angular().y(0.0);
-    out.angular().z(active ? cmd_wz.load() / max_wz_phys : 0.0);
+    // DDS reports positive angular velocity for a physical right turn on R1-D.
+    // ROS uses positive Z for a left turn, so invert the command at the bridge.
+    out.angular().z(active ? -cmd_wz.load() / max_wz_phys : 0.0);
     cmd_pub->Write(out);
   });
 

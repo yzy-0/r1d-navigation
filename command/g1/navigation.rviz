@@ -8,6 +8,9 @@ Visualization Manager:
       Name: Map
       Enabled: true
       Topic: /map
+    - Class: rviz/TF
+      Name: TF Frames
+      Enabled: false
     - Class: rviz/Odometry
       Name: R1-D
       Enabled: true
@@ -30,14 +33,23 @@ Visualization Manager:
       Color: 255; 190; 45
     - Class: rviz/PointCloud2
       Name: LIO live scan in map
-      Enabled: true
+      Enabled: false
       Topic: /lio/cloud_world
       Queue Size: 2
       Style: Points
-      Size (Pixels): 3
-      Alpha: 1
+      Size (Pixels): 1
+      Alpha: 0.45
       Color Transformer: FlatColor
       Color: 0; 255; 255
+    - Alpha: 0.85
+      Class: rviz/Axes
+      Enabled: true
+      Length: 0.38
+      Name: R1-D three-axis pose
+      Radius: 0.025
+      Reference Frame: base_link_calibrated
+      Show Trail: false
+      Value: true
     - Class: rviz/Marker
       Name: Local trajectory
       Enabled: true
