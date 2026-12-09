@@ -234,7 +234,7 @@
 -    LOG(INFO) << GREEN << " ---> Global ICP Converged Succeed! FitnessScore: " << icp.getFitnessScore() << RESET;
 +    const V3 mapped_up = init_guess_T.block<3, 3>(0, 0) * (mean_acce / acceleration_norm);
 +    const double tilt_deg = std::atan2(mapped_up.head<2>().norm(), mapped_up.z()) * 180.0 / M_PI;
-+    constexpr double max_gravity_error_deg = 5.0;
++    constexpr double max_gravity_error_deg = 10.0;
 +    if (!init_guess_T.allFinite() || !std::isfinite(tilt_deg) ||
 +        tilt_deg > max_gravity_error_deg) {
 +      ROS_WARN("Relocation rejected: ICP/IMU gravity error %.2f deg (limit %.1f deg)",
