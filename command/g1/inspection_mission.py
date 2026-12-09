@@ -495,7 +495,7 @@ class InspectionMission:
                 else:
                     stationary_since = None
             else:
-                command.angular.z = math.copysign(min(.24, max(.075, .65 * abs(error))), error)
+                command.angular.z = math.copysign(min(.24, max(.04, .65 * abs(error))), error)
             if now - last_log >= .5:
                 print(f'G1_INSPECT_TURN_DIAG xy={pose[1]} yaw_error_rad={error:.3f} '
                       f'output_wz_rad_s={command.angular.z:.3f} '

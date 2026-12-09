@@ -10,9 +10,11 @@ MOVING_YAW_LIMIT = .18
 TURN_YAW_LIMIT = .24
 LATERAL_ACCEL_LIMIT = .025
 GOAL_DISTANCE = .12
-GOAL_ALIGNMENT_EXIT_DISTANCE = .18
-GOAL_ALIGNMENT_EXIT_S = .35
+GOAL_ALIGNMENT_ENTRY_DISTANCE = .25
+GOAL_ALIGNMENT_EXIT_DISTANCE = .45
+GOAL_ALIGNMENT_EXIT_S = .80
 GOAL_HEADING = .12
+GOAL_TURN_MIN_RATE = .04
 TURN_START_ERROR = .80
 TURN_EXIT_ERROR = .28
 
@@ -137,12 +139,12 @@ class PathTracker:
                 target_heading_rad=final_yaw, target_error_rad=angle_delta(final_yaw, yaw),
             )
         self.goal_outside_since = None
-        if terminal and goal_distance <= GOAL_DISTANCE and not self.goal_alignment:
+        if terminal and goal_distance <= GOAL_ALIGNMENT_ENTRY_DISTANCE and not self.goal_alignment:
             self.reset_turn()
             self.goal_alignment = True
         if self.goal_alignment:
             error = angle_delta(final_yaw, yaw)
-            command = self.turn(error, GOAL_HEADING)
+            command = self.turn(error, GOAL_HEADING, GOAL_TURN_MIN_RATE)
             self.record_diagnostic(
                 'FINAL_ALIGNMENT_TURN' if command[1] else 'FINAL_ALIGNMENT_COMPLETE',
                 goal_distance_m=goal_distance, pose_stamp_s=pose_stamp.to_sec() if pose_stamp else None,
@@ -245,10 +247,10 @@ class PathTracker:
         self.turn_heading = None
         self.aligned_pose_stamp = None
 
-    def turn(self, error, tolerance):
+    def turn(self, error, tolerance, minimum_rate=.10):
         if abs(error) <= tolerance:
             self.turn_sign = 0.
             return 0., 0.
         if abs(error) < 2.8 or not self.turn_sign:
             self.turn_sign = math.copysign(1., error)
-        return 0., self.turn_sign * min(TURN_YAW_LIMIT, max(.10, .70 * abs(error)))
+        return 0., self.turn_sign * min(TURN_YAW_LIMIT, max(minimum_rate, .70 * abs(error)))

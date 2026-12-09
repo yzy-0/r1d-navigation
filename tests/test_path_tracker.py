@@ -24,22 +24,23 @@ class PathTrackerTest(unittest.TestCase):
     def test_distance_jitter_does_not_reverse_final_turn_after_a_replan(self):
         self.assertGreater(self.command(.11, 1.)[1], 0.)
         self.assertEqual(self.tracker.diagnostic_values['state'], 'FINAL_ALIGNMENT_TURN')
-        self.assertEqual(self.command(.19, 1.08, trajectory=402), (0., 0.))
+        self.assertEqual(self.command(.46, 1.08, trajectory=402), (0., 0.))
         self.assertEqual(self.tracker.diagnostic_values['state'], 'FINAL_ALIGNMENT_OUTSIDE_HOLD')
         self.assertAlmostEqual(self.tracker.diagnostic_values['outside_duration_s'], 0.)
-        self.assertEqual(self.command(.19, 1.08, trajectory=402), (0., 0.))
-        vx, wz = self.command(.16, 1.16, trajectory=402)
+        self.assertEqual(self.command(.46, 1.08, trajectory=402), (0., 0.))
+        self.assertEqual(self.command(.46, 1.16, trajectory=402), (0., 0.))
+        vx, wz = self.command(.30, 1.24, trajectory=402)
         self.assertEqual(vx, 0.)
         self.assertGreater(wz, 0.)
 
     def test_sustained_distance_increase_releases_final_alignment(self):
         self.command(.11, 1.)
-        self.assertEqual(self.command(.19, 1.08), (0., 0.))
-        self.assertEqual(self.command(.19, 1.24), (0., 0.))
-        self.assertLess(self.command(.19, 1.50)[1], 0.)
+        self.assertEqual(self.command(.46, 1.08), (0., 0.))
+        self.assertEqual(self.command(.46, 1.24), (0., 0.))
+        self.assertLess(self.command(.46, 1.90)[1], 0.)
         self.assertFalse(self.tracker.goal_alignment)
         self.assertEqual(self.tracker.diagnostic_values['state'], 'PATH_TURN')
-        self.assertAlmostEqual(self.tracker.diagnostic_events[0]['outside_duration_s'], .42)
+        self.assertAlmostEqual(self.tracker.diagnostic_events[0]['outside_duration_s'], .82)
         self.assertEqual(
             [(event['from'], event['to']) for event in self.tracker.diagnostic_events],
             [('FINAL_ALIGNMENT_OUTSIDE_HOLD', 'FINAL_ALIGNMENT_EXIT'),
@@ -48,8 +49,19 @@ class PathTrackerTest(unittest.TestCase):
 
     def test_new_goal_clears_final_alignment(self):
         self.command(.11, 1.)
-        self.command(.19, 1.08, goal=2)
+        self.command(.30, 1.08, goal=2)
         self.assertFalse(self.tracker.goal_alignment)
+
+    def test_terminal_alignment_starts_before_path_tracking_reaches_the_goal(self):
+        vx, wz = self.command(.20, 1.)
+        self.assertEqual(vx, 0.)
+        self.assertGreater(wz, 0.)
+        self.assertEqual(self.tracker.diagnostic_values['state'], 'FINAL_ALIGNMENT_TURN')
+
+    def test_final_alignment_uses_a_low_rate_near_the_heading_tolerance(self):
+        vx, wz = self.command(.20, 1., yaw=0., final_yaw=.13)
+        self.assertEqual(vx, 0.)
+        self.assertAlmostEqual(wz, .091)
 
 
 if __name__ == "__main__":
