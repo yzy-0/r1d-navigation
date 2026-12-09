@@ -1,0 +1,340 @@
+import ast
+import math
+import sys
+import importlib
+from types import SimpleNamespace
+from unittest.mock import patch
+import unittest
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'command' / 'g1'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'command'))
+
+from edge_follow import BODY_HALF_WIDTH, Surface
+from inspection import (
+    BOX_FACE_GRID_TOLERANCE_M, GAP_RANGE_M, OFFSET_M, box_face_grid_hit, confirmed_corner,
+    direction, face_approach_command, face_end, face_intersection, fit_face, heading, left,
+    Container, InspectionSettings, face_stopping_distance, load_containers, load_inspection, outside_turn,
+)
+
+
+class InspectionGeometryTest(unittest.TestCase):
+    def test_inspection_keywords_match_drive_guard_local_state_api(self):
+        root = Path(__file__).resolve().parents[1] / 'command' / 'g1'
+        guard_tree = ast.parse((root / 'drive_guard.py').read_text(encoding='utf-8'))
+        mission_tree = ast.parse((root / 'inspection_mission.py').read_text(encoding='utf-8'))
+        guard_class = next(node for node in guard_tree.body
+                           if isinstance(node, ast.ClassDef) and node.name == 'DriveGuard')
+        local_state = next(node for node in guard_class.body
+                           if isinstance(node, ast.FunctionDef) and node.name == 'local_state')
+        accepted = {argument.arg for argument in local_state.args.args + local_state.args.kwonlyargs}
+        accepts_extra_keywords = local_state.args.kwarg is not None
+        for call in ast.walk(mission_tree):
+            if not isinstance(call, ast.Call):
+                continue
+            if not isinstance(call.func, ast.Attribute) or call.func.attr != 'local_state':
+                continue
+            keywords = {keyword.arg for keyword in call.keywords if keyword.arg is not None}
+            self.assertTrue(accepts_extra_keywords or keywords <= accepted,
+                            f'unsupported DriveGuard.local_state keywords: {keywords - accepted}')
+
+    def test_gap_controller_stops_inside_the_previously_tested_range(self):
+        for gap in (.21, .245, .30):
+            self.assertEqual(face_approach_command(gap, math.pi / 2., 0.),
+                             (0., 0., 'GAP_REACHED'))
+
+    def test_gap_controller_turns_then_closes_and_backs_off_when_close(self):
+        self.assertEqual(face_approach_command(.55, 0., 0.)[2], 'TURN_TO_FACE')
+        self.assertEqual(face_approach_command(.55, math.pi / 2., 0.), (.12, 0., 'CLOSE_GAP'))
+        self.assertEqual(face_approach_command(.17, math.pi / 2., 0.), (-.12, 0., 'INCREASE_GAP'))
+        self.assertEqual(face_approach_command(None, math.pi / 2., 0.), (0., 0., 'NO_FACE'))
+        self.assertEqual(GAP_RANGE_M, (.18, .34))
+
+    def test_face_approach_uses_chassis_speed_and_feedback_braking_distance(self):
+        self.assertEqual(face_approach_command(.56, math.pi / 2., 0.),
+                         (.25, 0., 'CLOSE_GAP'))
+        self.assertEqual(face_approach_command(.60, math.pi / 2., 0., .25),
+                         (.25, 0., 'CLOSE_GAP'))
+        self.assertEqual(face_approach_command(.50, math.pi / 2., 0., .25),
+                         (0., 0., 'GAP_REACHED'))
+        self.assertEqual(face_approach_command(.35, math.pi / 2., 0.),
+                         (.12, 0., 'CLOSE_GAP'))
+        self.assertEqual(face_approach_command(.35, math.pi / 2., 0., .12),
+                         (0., 0., 'GAP_REACHED'))
+        self.assertEqual(face_approach_command(.17, math.pi / 2., 0., -.12),
+                         (0., 0., 'GAP_REACHED'))
+        self.assertAlmostEqual(face_stopping_distance(.25), .25)
+        self.assertAlmostEqual(face_stopping_distance(.12), .12)
+
+    def test_face_turn_uses_available_turn_command(self):
+        self.assertEqual(face_approach_command(.8, 0., 0.),
+                         (0., .24, 'TURN_TO_FACE'))
+
+    def test_face_normal_approach_uses_lidar_gap_and_the_confirmed_range(self):
+        face_yaw = -.73
+        outward_yaw = face_yaw + math.pi / 2.
+        self.assertEqual(face_approach_command(.26, outward_yaw, face_yaw),
+                         (0., 0., 'GAP_REACHED'))
+        self.assertEqual(face_approach_command(.52, outward_yaw, face_yaw),
+                         (.12, 0., 'CLOSE_GAP'))
+        self.assertEqual(face_approach_command(.16, outward_yaw, face_yaw),
+                         (-.12, 0., 'INCREASE_GAP'))
+
+    def test_known_box_face_cell_is_ignored_at_a_confirmed_gap(self):
+        yaw = -2.27
+        surface = Surface((-2.2568, 7.2424), yaw, 1.)
+        position = (-2.837, 7.728)
+        hit = {'grid':'static', 'hit_occupancy':100, 'hit_xy_m':(-2.475,7.175)}
+        gap = surface.gap(position, yaw)
+        self.assertTrue(GAP_RANGE_M[0] <= gap <= .65)
+        self.assertLess(abs(surface.distance(hit['hit_xy_m'])), BOX_FACE_GRID_TOLERANCE_M)
+        self.assertTrue(box_face_grid_hit(hit, surface, position, yaw))
+        farther = dict(hit, hit_xy_m=(-1.49, 6.60))
+        self.assertFalse(box_face_grid_hit(farther, surface, position, yaw))
+        self.assertFalse(box_face_grid_hit(dict(hit, grid='local', hit_occupancy=-1),
+                                           surface, position, yaw))
+
+    def test_config_follows_the_marked_corners_with_box_on_the_left(self):
+        config = Path(__file__).resolve().parents[1] / 'command' / 'g1' / 'inspection-corners.json'
+        box, = load_containers(config)
+        self.assertLess(box.edge_heading(0), -math.pi / 2.)
+        self.assertGreater(box.edge_heading(1), -math.pi / 2.)
+        self.assertGreater(box.edge_heading(2), 0.)
+
+    def test_live_intersection_follows_shifted_corners_on_both_box_sizes(self):
+        def panel(length, axis, start):
+            stations = np.linspace(.06, length - .06, 200)
+            xy = start + stations[:, None] * axis
+            return np.c_[xy, np.full(len(xy), .5)]
+
+        yaw = .12
+        axis = np.array((math.cos(yaw), math.sin(yaw)))
+        for length in (6., 13.):
+            actual = np.array((length + .27, .30))
+            points = np.vstack((panel(2.1, -axis, actual), panel(1.75, left(yaw), actual)))
+            seed = (length, 0.)
+            first = fit_face(points, seed, 0., (-2.2, .5), 1.)
+            second = fit_face(points, seed, math.pi / 2., (-.25, 2.1), 1.)
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(second)
+            corner = face_intersection(first, second)
+            self.assertLess(math.dist(corner, actual), .09)
+            turn = outside_turn(corner, first.yaw, second.yaw)
+            self.assertAlmostEqual((np.asarray(turn) - corner) @ left(first.yaw), -OFFSET_M)
+            self.assertAlmostEqual((np.asarray(turn) - corner) @ left(second.yaw), -OFFSET_M)
+
+    def test_missing_wall_returns_alone_do_not_make_a_corner(self):
+        surface = Surface((0., 0.), 0., 1.)
+        x = np.linspace(-.9, .36, 180)
+        wall = np.c_[x, np.zeros(len(x)), np.full(len(x), .5)]
+        self.assertIsNone(face_end(wall, (0., -.55, -.047), surface, (0., 0.)))
+        x = np.linspace(1.0, 1.6, 18)
+        behind = np.c_[x, np.full(len(x), .35), np.full(len(x), .12)]
+        corner = face_end(np.vstack((wall, behind)), (0., -.55, -.047), surface, (0., 0.))
+        self.assertLess(math.dist(corner, (.36, 0.)), .10)
+
+    def test_requires_three_stable_observations(self):
+        samples = deque([(0., (1., 1.)), (.10, (1.04, .98)), (.21, (2., 3.))], maxlen=3)
+        self.assertIsNone(confirmed_corner(samples))
+        samples[-1] = (.21, (1.02, 1.01))
+        self.assertEqual(confirmed_corner(samples), (1.02, 1.))
+
+
+class OfflineTwist:
+    def __init__(self):
+        self.linear = SimpleNamespace(x=0.)
+        self.angular = SimpleNamespace(z=0.)
+
+
+class OfflineStamp(float):
+    def to_sec(self):
+        return float(self)
+
+    def __sub__(self, other):
+        return OfflineStamp(float(self) - other)
+
+
+class InspectionMissionTest(unittest.TestCase):
+    def setUp(self):
+        # The motion loop runs without ROS or a DDS publisher.
+        geometry = SimpleNamespace(msg=SimpleNamespace(PoseStamped=object, Twist=OfflineTwist))
+        ros = SimpleNamespace(Time=SimpleNamespace(now=lambda: OfflineStamp(self.now)),
+                              is_shutdown=lambda: False, Publisher=lambda *args, **kwargs: None)
+        with patch.dict(sys.modules, {'geometry_msgs': geometry, 'geometry_msgs.msg': geometry.msg,
+                                      'rospy': ros}):
+            self.module = importlib.import_module('inspection_mission')
+        self.addCleanup(sys.modules.pop, 'inspection_mission', None)
+        self.now = 10.
+        self.position = np.array((0., -1.20))
+        self.yaw = math.pi / 2.
+        self.output = []
+        self.scan_time = -math.inf
+        self.feedback = SimpleNamespace(header=SimpleNamespace(), twist=OfflineTwist())
+        self.grid = SimpleNamespace(header=SimpleNamespace(), info=SimpleNamespace(resolution=.05))
+        self.guard = SimpleNamespace(
+            output=SimpleNamespace(get_num_connections=lambda: 1, publish=self.publish),
+            perception=self.perception, local_state=self.local_state, edge_surface=None,
+            stationary=lambda sample: abs(sample.twist.linear.x) + abs(sample.twist.angular.z) < .035,
+            cutoff=False, navigation_clearance_problem=lambda *args, **kwargs: None,
+        )
+        self.mission = self.module.InspectionMission(
+            self.guard, SimpleNamespace(poll=lambda: None), None, InspectionSettings(),
+        )
+        self.addCleanup(patch.stopall)
+        patch.object(self.module, 'time',
+                     SimpleNamespace(monotonic=lambda: self.now, sleep=lambda _: None)).start()
+
+    def perception(self):
+        self.feedback.header.stamp = OfflineStamp(self.now)
+        self.grid.header.stamp = OfflineStamp(self.now)
+        return {'feedback': self.feedback, 'grid': self.grid}
+
+    def local_state(self, _sensors, **_kwargs):
+        return OfflineStamp(self.now), tuple(self.position), self.yaw
+
+    def publish(self, command):
+        speed, turn = command.linear.x, command.angular.z
+        self.output.append((self.now, speed, turn))
+        self.position += speed * .05 * direction(self.yaw + .025 * turn)
+        self.yaw += .05 * turn
+        self.feedback.twist = command
+        self.now += .05
+        if self.now > 250.:
+            self.fail(f'inspection stuck in {self.mission.phase} at {self.position}')
+
+    def panel(self, start, end):
+        fraction = np.linspace(.001, .999, max(60, int(math.dist(start, end) * 95)))
+        points = np.asarray(start) + fraction[:, None] * (np.asarray(end) - start)
+        return np.c_[points, np.full(len(points), .45)]
+
+    def test_approach_continues_between_frames_and_resumes_after_dropout(self):
+        points = self.panel((-1.6, 0.), (1.6, 0.))
+        first = self.now
+        def scan():
+            if first + .8 < self.now < first + 1.8 or self.now - self.scan_time < .20:
+                return None
+            self.scan_time = self.now
+            return self.now, (*self.position, -.047), points
+        self.mission.scan = scan
+        self.mission.approach_box_face((0., 0.), 0.)
+        self.assertTrue(all(vx > 0. for t, vx, _ in self.output if first + .50 < t < first + .78))
+        self.assertTrue(all(vx == 0. for t, vx, _ in self.output if first + 1.50 < t < first + 1.79))
+        self.assertTrue(any(vx > 0. for t, vx, _ in self.output if t >= first + 2.0))
+        self.assertGreater(self.position[1] + 1.20, .50)
+        self.assertAlmostEqual(self.yaw, 0., delta=.085)
+
+    def test_stale_feedback_holds_until_distinct_stationary_samples(self):
+        original = self.guard.perception
+        def perception():
+            if self.now < 10.25:
+                raise ValueError('stale feedback')
+            return original()
+        self.guard.perception = perception
+        self.mission.read()
+        self.assertGreaterEqual(self.now, 10.34)
+        self.assertTrue(all(vx == 0. and wz == 0. for _, vx, wz in self.output))
+
+    def test_new_clear_grids_resume_after_obstacle_without_changing_phase(self):
+        self.mission.phase = 'edge_1_2'
+        self.guard.navigation_clearance_problem = lambda *args, **kwargs: (
+            ('blocked', {}) if self.now < 10.12 else None
+        )
+        command = OfflineTwist()
+        command.linear.x = .12
+        for _ in range(5):
+            sensors, pose = self.mission.read()
+            self.mission.send_checked(command, sensors, pose)
+        self.assertEqual([vx for _, vx, _ in self.output], [0., 0., 0., 0., .12])
+        self.assertEqual(self.mission.phase, 'edge_1_2')
+
+    def test_approach_sweep_ignores_only_cells_supported_by_the_measured_face(self):
+        face = Surface((0., 0.), 0., self.now)
+        position = (0., -.60)
+        command = OfflineTwist()
+        command.linear.x = .10
+        seen = []
+
+        def clearance(*_args, ignore_local_cell=None, **_kwargs):
+            on_face = ignore_local_cell(.20, 0., 100)
+            nearby = ignore_local_cell(.20, .10, 100)
+            seen.append((on_face, nearby))
+            return None if on_face and not nearby else ('sweep hit', {})
+
+        self.guard.navigation_clearance_problem = clearance
+        sensors = self.perception()
+        pose = (OfflineStamp(self.now), position, math.pi / 2.)
+        self.assertTrue(self.mission.send_checked(command, sensors, pose, face=face, wall_end=.8))
+        self.assertEqual(seen[-1], (True, False))
+        self.assertEqual(self.output[-1][1], .10)
+
+    def test_confirmed_corner_allows_matching_cells_on_the_measured_next_face(self):
+        first = Surface((0., 0.), 0., self.now)
+        second = Surface((0., 0.), math.pi / 2., self.now)
+        position = (0., -.60)
+        command = OfflineTwist()
+        command.linear.x = .10
+        observed = []
+
+        def clearance(*_args, ignore_local_cell=None, **_kwargs):
+            observed.append((ignore_local_cell(.02, .50, 100),
+                             ignore_local_cell(.30, .50, 100)))
+            return None
+
+        self.guard.navigation_clearance_problem = clearance
+        sensors = self.perception()
+        pose = (OfflineStamp(self.now), position, math.pi / 2.)
+        self.assertTrue(self.mission.send_checked(
+            command, sensors, pose, face=first, wall_end=.8,
+            box_corner=(0., 0.), corner_face=second,
+        ))
+        self.assertEqual(observed, [(True, False)])
+
+    def test_three_edges_use_actual_corners_when_map_lengths_are_wrong(self):
+        # Generate returns from visible panels and a background beyond them.
+        # There is no ROS, DDS, vehicle dynamics, or physical safety validation.
+        for length in (6., 13.):
+            self.now = 10.
+            self.scan_time = -math.inf
+            self.position = np.array((.03, -.95))
+            self.yaw = math.pi / 2.
+            self.feedback.twist = OfflineTwist()
+            self.mission.previous_pose = None
+            self.guard.edge_surface = None
+            width = 2.85
+            corners = [(0., 0.), (length, 0.), (length, width), (0., width)]
+            panels = [self.panel(corners[i], corners[(i + 1) % 4]) for i in range(4)]
+            background = np.concatenate([self.panel((a, b), (c, d))
+                                         for a, b, c, d in [(-2,-2,length+2,-2),
+                                                             (length+2,-2,length+2,5),
+                                                             (length+2,5,-2,5),
+                                                             (-2,5,-2,-2)]])
+            def scan():
+                if self.now - self.scan_time < .28:
+                    return None
+                self.scan_time = self.now
+                x, y = self.position
+                lid = self.position - .133184 * direction(self.yaw)
+                visible = [panel for panel, outside in zip(panels, (y < 0., x > length,
+                                                                   y > width, x < 0.)) if outside]
+                delta = background[:, :2] - lid
+                near = np.full(len(delta), -np.inf)
+                far = np.full(len(delta), np.inf)
+                for index, boundary in enumerate((length, width)):
+                    along = delta[:, index]
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        a, b = -lid[index] / along, (boundary - lid[index]) / along
+                    near = np.maximum(near, np.minimum(a, b))
+                    far = np.minimum(far, np.maximum(a, b))
+                hidden = (near < far) & (far > 0.) & (near < 1.)
+                points = np.concatenate([*visible, background[~hidden]])
+                return self.now, (*lid, -.047), points
+
+            self.mission.scan = scan
+            box = Container('box', (.03, -.95), ((0., 0.), (9.5, 0.), (9.5, 3.), (0., 3.)))
+            self.mission.approach = lambda _: None
+            self.mission.run([box])
+            self.assertAlmostEqual(self.position[0], 0., delta=.20)
+            self.assertAlmostEqual(self.position[1], width + .30 + BODY_HALF_WIDTH, delta=.20)

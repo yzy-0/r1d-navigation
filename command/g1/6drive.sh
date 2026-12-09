@@ -5,11 +5,11 @@ if [[ "${1:-}" == --check ]]; then
   shift
 fi
 case "$#:${1:-}" in
-  0:|2:--straight|3:--edge) ;;
-  *) echo 'Usage: 6drive.sh [--check] [--straight DISTANCE_M | --edge MAP_X MAP_Y]' >&2; exit 2 ;;
+  0:|2:--straight|3:--edge|4:--edge|2:--inspect) ;;
+  *) echo 'Usage: 6drive.sh [--check] [--straight DISTANCE_M | --edge MAP_X MAP_Y [GAP_M] | --inspect ROUTE_JSON]' >&2; exit 2 ;;
 esac
 source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
-if [[ $# -eq 0 ]]; then
+if [[ $# -eq 0 || "${1:-}" == --inspect ]]; then
   source "$G1_BUILD/pp_devel/setup.bash" --extend
 fi
 source "$ROOT/bridge_ws/devel/setup.bash" --extend

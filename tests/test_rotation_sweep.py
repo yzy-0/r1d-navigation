@@ -5,7 +5,10 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "command"))
-from costmap_guard import navigation_sweep, straight_sweep_obstacle, sweep_obstacle
+from costmap_guard import (
+    CHASSIS_HALF_WIDTH_M, navigation_sweep, rotation_sweep_obstacle, straight_sweep_obstacle,
+    sweep_obstacle,
+)
 
 
 def single_cell(x, y, occupancy=100):
@@ -20,6 +23,19 @@ def single_cell(x, y, occupancy=100):
 
 
 class RotationSweepTest(unittest.TestCase):
+    def test_short_turn_uses_the_requested_direction(self):
+        grid = single_cell(.16, .31)
+        self.assertIsNone(rotation_sweep_obstacle(grid, (0., 0.), 0., -.24))
+        self.assertIsNotNone(rotation_sweep_obstacle(grid, (0., 0.), 0., .24))
+
+    def test_recorded_turn_still_detects_a_cell_touching_the_chassis(self):
+        position = (.793467, 6.421927)
+        yaw = .760373
+        for occupancy in (100, -1):
+            self.assertIsNotNone(rotation_sweep_obstacle(
+                single_cell(.725, 6.675, occupancy), position, yaw, -.20,
+            ))
+
     def test_reported_right_turn_clears_forward_cell(self):
         position, yaw = (4.66291615, .47845375), -1.85529990
         grid = single_cell(4.375, .175)
@@ -76,6 +92,30 @@ class StraightSweepTest(unittest.TestCase):
                 self.assertIsNotNone(sweep_obstacle(grid, *navigation_sweep(position, yaw, .14, wz, .30)))
                 self.assertIsNone(straight_sweep_obstacle(grid, position, yaw, .30, wz / .14))
                 self.assertIsNone(straight_sweep_obstacle(grid, position, yaw, .59))
+
+    def test_edge_side_margin_clears_field_stop_without_admitting_a_forward_hit(self):
+        position = (-3.39796711380975, 1.905614194440067)
+        yaw = .8617319875024002
+        cell = single_cell(-3.3749999623745683, 2.3750000443309545)
+        self.assertIsNotNone(straight_sweep_obstacle(cell, position, yaw, .30))
+        self.assertIsNone(straight_sweep_obstacle(cell, position, yaw, .0874))
+        self.assertIsNone(straight_sweep_obstacle(cell, position, yaw, .59, half_width=CHASSIS_HALF_WIDTH_M))
+        ahead = single_cell(position[0] + .70 * math.cos(yaw), position[1] + .70 * math.sin(yaw))
+        self.assertIsNotNone(straight_sweep_obstacle(ahead, position, yaw, .59, half_width=CHASSIS_HALF_WIDTH_M))
+        near_side = single_cell(position[0] - .27 * math.sin(yaw), position[1] + .27 * math.cos(yaw))
+        self.assertIsNotNone(straight_sweep_obstacle(near_side, position, yaw, .59, half_width=CHASSIS_HALF_WIDTH_M))
+
+    def test_logged_braking_hit_is_outside_the_actual_chassis(self):
+        position = (-3.3077328161828, 1.9944449267721684)
+        yaw = .845421104401783
+        distance = .09544289129339248
+        side = single_cell(-3.3249999623745685, 2.4250000443309547)
+        self.assertIsNotNone(straight_sweep_obstacle(side, position, yaw, distance))
+        self.assertIsNone(straight_sweep_obstacle(side, position, yaw, distance,
+                                                  half_width=CHASSIS_HALF_WIDTH_M))
+        ahead = single_cell(position[0] + .31 * math.cos(yaw), position[1] + .31 * math.sin(yaw))
+        self.assertIsNotNone(straight_sweep_obstacle(ahead, position, yaw, distance,
+                                                     half_width=CHASSIS_HALF_WIDTH_M))
 
     def test_occupied_and_unknown_cells_in_the_driving_strip_block(self):
         for occupancy in (100, -1):

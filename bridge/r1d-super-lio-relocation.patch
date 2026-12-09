@@ -69,7 +69,7 @@
  
  
 +bool ROSWrapper::sync_relocation_measure(MeasureGroup& meas) {
-+  constexpr double max_imu_gap = 0.05;
++  constexpr double max_imu_gap = 0.10;
 +  if (synchronization_lost_ || imu_buffer_.size() < 2) return false;
 +
 +  if (fresh_after_registration_) {

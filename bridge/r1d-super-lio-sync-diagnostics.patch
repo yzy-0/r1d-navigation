@@ -1,0 +1,30 @@
+--- a/src/ros/ROSWrapper.cpp
++++ b/src/ros/ROSWrapper.cpp
+@@ -506,8 +506,15 @@ bool ROSWrapper::sync_relocation_measure(MeasureGroup& meas) {
+       imu_buffer_.pop_front();
+     }
+     bool covered = imu_buffer_.front().secs <= begin;
++    double largest_imu_gap = 0.0;
++    double largest_imu_gap_at = 0.0;
+     for (std::size_t i = 1; covered && i < imu_buffer_.size(); ++i) {
+-      if (imu_buffer_[i].secs - imu_buffer_[i - 1].secs > max_imu_gap) covered = false;
++      const double imu_gap = imu_buffer_[i].secs - imu_buffer_[i - 1].secs;
++      if (imu_gap > largest_imu_gap) {
++        largest_imu_gap = imu_gap;
++        largest_imu_gap_at = imu_buffer_[i - 1].secs;
++      }
++      if (imu_gap > max_imu_gap) covered = false;
+       if (imu_buffer_[i].secs >= scan.end_time) break;
+     }
+     if (!covered) {
+@@ -515,7 +522,9 @@ bool ROSWrapper::sync_relocation_measure(MeasureGroup& meas) {
+         synchronization_lost_ = true;
+         imu_buffer_.clear();
+         lidar_buffer_.clear();
+-        ROS_ERROR("IMU coverage lost; relocation required before publishing odometry again");
++        ROS_ERROR("IMU coverage lost; relocation required; scan=[%.9f,%.9f] begin=%.9f imu_last=%.9f largest_gap=%.6fs at=%.9f limit=%.3fs",
++                  scan.start_time, scan.end_time, begin, last_timestamp_imu_,
++                  largest_imu_gap, largest_imu_gap_at, max_imu_gap);
+         return false;
+       }
+       ROS_WARN_THROTTLE(1.0, "Skipping relocation startup scan without IMU coverage");

@@ -10,6 +10,7 @@ NAV_IN_PLACE_RADIUS_M = .35
 # Include approximately 3 cm fore and aft and 2 cm on each side.
 STRAIGHT_REAR_M = .335
 STRAIGHT_FRONT_M = .260
+CHASSIS_HALF_WIDTH_M = .243
 STRAIGHT_HALF_WIDTH_M = .264
 
 
@@ -62,14 +63,9 @@ def turn_clear(grid, x, y):
                if math.hypot(i, j)*resolution <= .45)
 
 
-def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0.):
+def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0., *,
+                            half_width=STRAIGHT_HALF_WIDTH_M, ignore=None):
     """Check occupied cell squares against the padded chassis along the arc."""
-    info = grid.info
-    res = info.resolution
-    if not math.isfinite(res) or res <= 0.:
-        raise ValueError('invalid sweep grid resolution')
-    origin = info.origin.position
-    half_cell = res / 2.
     length = (STRAIGHT_FRONT_M + STRAIGHT_REAR_M) / 2.
     body_center = (STRAIGHT_FRONT_M - STRAIGHT_REAR_M) / 2.
     x, y = position
@@ -79,7 +75,7 @@ def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0.):
         # Bound the corner motion between samples in the sampled body frame.
         # The axle travels mostly along the longitudinal axis.
         reach = math.hypot(max(STRAIGHT_FRONT_M, STRAIGHT_REAR_M) + abs(NAV_WHEEL_AXLE_X_M),
-                           STRAIGHT_HALF_WIDTH_M)
+                           half_width)
         half_step = abs(distance) / (2. * steps)
         half_turn = turn / (2. * steps)
         corner_shift = reach * half_turn
@@ -96,14 +92,41 @@ def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0.):
                           axle_y + chord * math.sin(yaw + angle / 2.) + offset * math.sin(heading),
                           heading))
         length += half_step + corner_shift
-        width = STRAIGHT_HALF_WIDTH_M + half_step * half_turn + corner_shift
+        width = half_width + half_step * half_turn + corner_shift
     else:
         # The union of a rectangle translated along its axis is a rectangle.
         offset = body_center + distance / 2.
         poses = [(x + offset * math.cos(yaw), y + offset * math.sin(yaw), yaw)]
         length += abs(distance) / 2.
-        width = STRAIGHT_HALF_WIDTH_M
+        width = half_width
 
+    return rectangle_sweep_hit(grid, poses, length, width, ignore)
+
+
+def rotation_sweep_obstacle(grid, position, yaw, angle):
+    """Check the padded chassis as it rotates through a signed angle about the axle."""
+    axle_x = position[0] + NAV_WHEEL_AXLE_X_M * math.cos(yaw)
+    axle_y = position[1] + NAV_WHEEL_AXLE_X_M * math.sin(yaw)
+    offset = (STRAIGHT_FRONT_M - STRAIGHT_REAR_M) / 2. - NAV_WHEEL_AXLE_X_M
+    steps = max(1, math.ceil(abs(angle) / .04))
+    margin = math.hypot(max(STRAIGHT_FRONT_M - NAV_WHEEL_AXLE_X_M,
+                            STRAIGHT_REAR_M + NAV_WHEEL_AXLE_X_M),
+                        STRAIGHT_HALF_WIDTH_M) * abs(angle) / (2. * steps)
+    poses = []
+    for index in range(steps + 1):
+        heading = yaw + angle * index / steps
+        poses.append((axle_x + offset * math.cos(heading), axle_y + offset * math.sin(heading), heading))
+    return rectangle_sweep_hit(grid, poses, (STRAIGHT_FRONT_M + STRAIGHT_REAR_M) / 2. + margin,
+                               STRAIGHT_HALF_WIDTH_M + margin)
+
+
+def rectangle_sweep_hit(grid, poses, length, width, ignore=None):
+    info = grid.info
+    res = info.resolution
+    if not math.isfinite(res) or res <= 0.:
+        raise ValueError('invalid sweep grid resolution')
+    origin = info.origin.position
+    half_cell = res / 2.
     for index, (cx, cy, heading) in enumerate(poses):
         c, s = math.cos(heading), math.sin(heading)
         extent_x = abs(c)*length + abs(s)*width
@@ -126,7 +149,8 @@ def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0.):
                 if (abs(dx) <= extent_x + half_cell and abs(dy) <= extent_y + half_cell
                         and abs(c*dx + s*dy) <= length + cell_extent
                         and abs(-s*dx + c*dy) <= width + cell_extent):
-                    return SweepHit(x, y, row, col, occupancy, index)
+                    if ignore is None or not ignore(x, y, occupancy):
+                        return SweepHit(x, y, row, col, occupancy, index)
     return None
 
 
@@ -154,7 +178,7 @@ def navigation_sweep(position, yaw, forward, angular, distance):
     return centers, body_radius + step / 2
 
 
-def sweep_obstacle(grid, centers, radius, *, details=False):
+def sweep_obstacle(grid, centers, radius, *, details=False, ignore=None):
     """Return the first blocked cell in grid order, with optional overlap details."""
     info = grid.info
     res = info.resolution
@@ -180,5 +204,6 @@ def sweep_obstacle(grid, centers, radius, *, details=False):
             for index, (cx, cy) in enumerate(centers):
                 if (max(0., abs(x - cx) - half_cell)**2 + max(0., abs(y - cy) - half_cell)**2
                         <= radius_squared):
-                    return SweepHit(x, y, row, col, occupancy, index) if details else (x, y)
+                    if ignore is None or not ignore(x, y, occupancy):
+                        return SweepHit(x, y, row, col, occupancy, index) if details else (x, y)
     return None

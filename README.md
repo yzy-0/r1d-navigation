@@ -6,5 +6,6 @@
 - [六终端入口、跟踪器和扫掠保护](command/g1/)
 - [ROS 到 R1-D DDS 桥及点云适配](bridge/)
 - [G1 局部规划器受阻重规划补丁](command/g1/r1d_guard_replan.patch)
+- [Super-LIO IMU 覆盖诊断补丁](bridge/r1d-super-lio-sync-diagnostics.patch)
 
 这里维护 R1-D 适配层。G1 规划工作区、Unitree SDK、Super-LIO、L2 驱动及环境地图需要在部署端准备。场地地图、录包和设备凭据按现场单独管理。
