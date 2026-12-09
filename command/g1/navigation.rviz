@@ -28,6 +28,16 @@ Visualization Manager:
       Alpha: 1
       Color Transformer: FlatColor
       Color: 255; 190; 45
+    - Class: rviz/PointCloud2
+      Name: LIO live scan in map
+      Enabled: true
+      Topic: /lio/cloud_world
+      Queue Size: 2
+      Style: Points
+      Size (Pixels): 3
+      Alpha: 1
+      Color Transformer: FlatColor
+      Color: 0; 255; 255
     - Class: rviz/Marker
       Name: Local trajectory
       Enabled: true
@@ -41,6 +51,9 @@ Visualization Manager:
     - Class: rviz/MoveCamera
     - Class: rviz/SetGoal
       Topic: /move_base_simple/goal
+    - Class: rviz/PublishPoint
+      Topic: /clicked_point
+      Single click: true
   Views:
     Current: {Class: rviz/TopDownOrtho, Name: TopDownOrtho, Scale: 46, Angle: 0, X: 8, Y: -3}
 Window Geometry:
