@@ -51,9 +51,11 @@ Visualization Manager:
     - Class: rviz/MoveCamera
     - Class: rviz/SetGoal
       Topic: /move_base_simple/goal
-    - Class: rviz/PublishPoint
-      Topic: /clicked_point
-      Single click: true
+    - Class: rviz/SetInitialPose
+      Topic: /initialpose
+      Covariance x: 0.25
+      Covariance y: 0.25
+      Covariance yaw: 0.06853891945200942
   Views:
     Current: {Class: rviz/TopDownOrtho, Name: TopDownOrtho, Scale: 46, Angle: 0, X: 8, Y: -3}
 Window Geometry:
