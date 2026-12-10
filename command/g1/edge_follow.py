@@ -22,7 +22,6 @@ MAX_SPEED = .12
 FIELD_GAP_TOLERANCE = .04
 FIELD_MAX_HEADING_CHANGE = .05
 FIELD_SURFACE_WINDOW_S = .42
-REALIGN_HEADING_ERROR_RAD = .70
 
 
 class Surface(NamedTuple):
@@ -164,10 +163,6 @@ class EdgeRun:
             heading = self.heading + max(-heading_limit, min(heading_limit, change))
             heading_error = angle_delta(heading, yaw)
         self.control_gap = gap
-        if not self.strict and abs(heading_error) > REALIGN_HEADING_ERROR_RAD:
-            angular = max(-self.angular_limit, min(self.angular_limit, .75 * heading_error))
-            return 0., angular
-
         low_gap, high_gap = self.gap_band
         gap_error = gap - min(high_gap, max(low_gap, gap))
         is_recent = age <= .30

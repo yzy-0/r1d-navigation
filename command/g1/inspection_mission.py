@@ -10,7 +10,7 @@ import numpy as np
 import rospy
 
 from costmap_guard import static_clear
-from edge_follow import BODY_FRONT, REALIGN_HEADING_ERROR_RAD, EdgeRun, Surface
+from edge_follow import BODY_FRONT, EdgeRun, Surface
 from inspection import (
     BOX_FACE_GRID_TOLERANCE_M, FACE_BAND_M, confirmed_corner,
     direction, face_approach_command, face_end, face_intersection, face_stopping_distance,
@@ -647,7 +647,6 @@ class InspectionMission:
         last_log = -math.inf
         last_corner_candidate_log = -math.inf
         finish_speed = min(CORNER_FINISH_SPEED_MPS, self.settings.cruise_mps)
-        aligning_heading = False
         print(f'G1_INSPECT_EDGE_START box={box.name} from={index + 1} to={index + 2}', flush=True)
         while True:
             sensors, pose = self.read()
@@ -813,13 +812,6 @@ class InspectionMission:
                 run.control_gap = surface.gap(position, pose[2])
             else:
                 command.linear.x, command.angular.z = run.motion(pose, surface, now, pose_time)
-            heading_error = angle_delta(surface.yaw, pose[2])
-            needs_heading_alignment = abs(heading_error) > REALIGN_HEADING_ERROR_RAD
-            if needs_heading_alignment != aligning_heading:
-                action = 'rotate_in_place' if needs_heading_alignment else 'resume_edge'
-                print(f'G1_INSPECT_EDGE_ALIGN phase={self.phase} action={action} '
-                      f'heading_error_rad={heading_error:.3f} gap_m={run.control_gap:.3f}', flush=True)
-                aligning_heading = needs_heading_alignment
             if corner is None:
                 command.linear.x = min(command.linear.x, max(0., run.remaining(position)))
             if now - last_log >= 1.:
