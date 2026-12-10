@@ -635,6 +635,7 @@ class InspectionMission:
         surface = self.guard.edge_surface
         observations = deque(maxlen=3)
         corners = deque(maxlen=3)
+        seeded_corners = deque(maxlen=3)
         wall_extent = None
         corner = None
         corner_face = None
@@ -644,6 +645,7 @@ class InspectionMission:
         run = None
         epoch = self.pose_epoch
         last_log = -math.inf
+        last_corner_candidate_log = -math.inf
         finish_speed = min(CORNER_FINISH_SPEED_MPS, self.settings.cruise_mps)
         print(f'G1_INSPECT_EDGE_START box={box.name} from={index + 1} to={index + 2}', flush=True)
         while True:
@@ -651,6 +653,7 @@ class InspectionMission:
             if epoch != self.pose_epoch:
                 observations.clear()
                 corners.clear()
+                seeded_corners.clear()
                 surface = wall_extent = corner = run = None
                 corner_face = last_corner_surface = None
                 finishing_corner = False
@@ -699,6 +702,7 @@ class InspectionMission:
             if not self.wait_for_surface(surface, sensors, corner_finish=corner_finish, reason=reason):
                 wall_extent = None
                 corners.clear()
+                seeded_corners.clear()
                 continue
             if corner_finish and not finishing_corner:
                 print(f'G1_INSPECT_CORNER_FINISH phase={self.phase} remaining_m={remaining:.3f} '
@@ -729,12 +733,15 @@ class InspectionMission:
                         corners.append((stamp, estimate))
                         corner = confirmed_corner(corners)
                         if corner is not None:
+                            seeded_corners.clear()
                             corner_face = next_face
                             next_heading = next_face.yaw if next_face is not None else turn_yaw
                             print(f'G1_INSPECT_CORNER number={index + 2} xy={corner} '
                                   f'edge_length_m={math.dist(start_corner, corner):.3f} '
                                   f'next_yaw_rad={next_heading:.3f}', flush=True)
                     else:
+                        # Keep map-seeded evidence separate. Clearing this
+                        # ray-based queue must not erase stable wall-end samples.
                         corners.clear()
 
                     # The map corner is a coarse prior. When the measured wall
@@ -750,17 +757,24 @@ class InspectionMission:
                         )
                         robot_is_near_endpoint = wall_extent - station <= BODY_FRONT + .40
                         if endpoint_is_near_seed and robot_is_near_endpoint:
-                            if (corners and (stamp - corners[-1][0] > self.settings.scan_grace_s
-                                             or math.dist(endpoint, corners[-1][1]) > .60)):
-                                corners.clear()
-                            corners.append((stamp, tuple(endpoint)))
-                            corner = confirmed_corner(corners)
+                            if (seeded_corners and
+                                    (stamp - seeded_corners[-1][0] > self.settings.scan_grace_s
+                                     or math.dist(endpoint, seeded_corners[-1][1]) > .60)):
+                                seeded_corners.clear()
+                            seeded_corners.append((stamp, tuple(endpoint)))
+                            corner = confirmed_corner(seeded_corners)
                             if corner is not None:
                                 turn_yaw = yaw + math.pi / 2.
                                 next_heading = next_face.yaw if next_face is not None else box.edge_heading((index + 1) % 4)
                                 print(f'G1_INSPECT_CORNER_SEED number={index + 2} xy={corner} '
                                       f'map_error_m={math.dist(corner, map_corner):.3f} '
                                       f'edge_length_m={math.dist(start_corner, corner):.3f}', flush=True)
+                            elif time.monotonic() - last_corner_candidate_log >= 1.:
+                                print(f'G1_INSPECT_CORNER_SEED_CANDIDATE number={index + 2} '
+                                      f'observations={len(seeded_corners)} '
+                                      f'map_error_m={math.dist(endpoint, map_corner):.3f} '
+                                      f'robot_to_end_m={wall_extent - station:.3f}', flush=True)
+                                last_corner_candidate_log = time.monotonic()
 
             if corner is not None:
                 if not corner_finish:

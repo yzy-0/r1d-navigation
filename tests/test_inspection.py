@@ -315,7 +315,7 @@ class InspectionMissionTest(unittest.TestCase):
         self.position = np.array((target - .50, -.64))
         self.yaw = 0.
         self.guard.edge_surface = Surface((0., 0.), 0., self.now)
-        box = Container('box', (0., -.50), ((0., 0.), (5., 0.), (5., 3.), (0., 3.)))
+        box = Container('box', (0., -.50), ((0., 0.), (1.50, 0.), (1.50, 3.), (0., 3.)))
         points = self.panel((0., 0.), (1.50, 0.))
         last_face_at = self.now + .24
 
@@ -341,7 +341,7 @@ class InspectionMissionTest(unittest.TestCase):
         with patch.object(self.module, 'supported_face_station',
                           side_effect=lambda *_args, **_kwargs: 1.50 - self.position[0]), \
              patch.object(self.module, 'fit_face', return_value=None), \
-             patch.object(self.module, 'face_end', return_value=(1.50, 0.)):
+             patch.object(self.module, 'face_end', return_value=None):
             corner, _ = self.mission.edge(box, 0, (0., 0.), 0.)
 
         np.testing.assert_allclose(corner, (1.50, 0.))
