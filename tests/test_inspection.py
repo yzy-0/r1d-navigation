@@ -311,7 +311,8 @@ class InspectionMissionTest(unittest.TestCase):
 
     def test_edge_finishes_at_confirmed_corner_during_face_fit_dropout(self):
         target = 1.50 + self.mission.settings.offset
-        self.position = np.array((target - .32, -.50))
+        # Field run DfugJb lost the fit with 0.42–0.45 m still to the turn.
+        self.position = np.array((target - .50, -.64))
         self.yaw = 0.
         self.guard.edge_surface = Surface((0., 0.), 0., self.now)
         box = Container('box', (0., -.50), ((0., 0.), (5., 0.), (5., 3.), (0., 3.)))
@@ -319,7 +320,7 @@ class InspectionMissionTest(unittest.TestCase):
         last_face_at = self.now + .24
 
         def scan():
-            if self.now - self.scan_time < .09:
+            if last_face_at + 2. < self.now < last_face_at + 3.3 or self.now - self.scan_time < .09:
                 return None
             self.scan_time = self.now
             self.mission.last_scan_sample = self.now, (*self.position, -.047), points
@@ -328,12 +329,15 @@ class InspectionMissionTest(unittest.TestCase):
         def observe(_observations, sample, _seed, _yaw, _span, _pose, previous):
             if sample is not None and self.now <= last_face_at:
                 return Surface((0., 0.), 0., sample[0])
-            if self.now > last_face_at + 5.:
+            if self.now > last_face_at + 10.:
                 self.fail('inspection missed the confirmed corner during loss of the face fit')
             return previous
 
         self.mission.scan = scan
         self.mission.observe_surface = observe
+        self.guard.navigation_clearance_problem = lambda *_args, **_kwargs: (
+            ('obstacle in sweep', {}) if last_face_at + 1. < self.now < last_face_at + 1.4 else None
+        )
         with patch.object(self.module, 'supported_face_station',
                           side_effect=lambda *_args, **_kwargs: 1.50 - self.position[0]), \
              patch.object(self.module, 'fit_face', return_value=None), \
@@ -341,7 +345,13 @@ class InspectionMissionTest(unittest.TestCase):
             corner, _ = self.mission.edge(box, 0, (0., 0.), 0.)
 
         np.testing.assert_allclose(corner, (1.50, 0.))
-        self.assertTrue(any(vx > 0. for t, vx, _ in self.output if t > last_face_at + .65))
+        finishing_speeds = [vx for t, vx, _ in self.output if t > last_face_at + .65 and vx > 0.]
+        self.assertTrue(finishing_speeds)
+        self.assertLessEqual(max(finishing_speeds), .08)
+        for start, end in ((1.05, 1.35), (2.8, 3.25)):
+            speeds = [vx for t, vx, _ in self.output if last_face_at + start < t < last_face_at + end]
+            self.assertTrue(speeds)
+            self.assertTrue(all(vx == 0. for vx in speeds))
         self.assertAlmostEqual(self.position[0], target, delta=.035)
 
     def test_three_edges_use_actual_corners_when_map_lengths_are_wrong(self):

@@ -23,8 +23,7 @@ LOOP_S = .035
 POSE_CHECK_S = 2.
 APPROACH_STALL_S = 5.
 APPROACH_LOCAL_END_GRACE_S = 1.25
-CORNER_FINISH_DISTANCE_M = .30
-CORNER_FINISH_SURFACE_AGE_S = 5.
+MIN_CORNER_FINISH_DISTANCE_M = .30
 CORNER_FINISH_SPEED_MPS = .08
 
 
@@ -531,9 +530,10 @@ class InspectionMission:
         gap_to_line = float(np.median([item.distance(position) for item in observations]))
         return Surface(tuple(position + gap_to_line * normal), face_yaw, stamp)
 
-    def wait_for_surface(self, face, sensors, *, corner_finish=False):
+    def wait_for_surface(self, face, sensors, *, corner_finish=False,
+                         reason='waiting for fresh and consistent box face'):
         if not corner_finish and not self.fresh_surface(face):
-            self.hold('surface', 'waiting for fresh and consistent box face')
+            self.hold('surface', reason)
             return False
         if 'surface' in self.holds and not self.guard.stationary(sensors['feedback']):
             self.send(Twist())
@@ -644,6 +644,7 @@ class InspectionMission:
         run = None
         epoch = self.pose_epoch
         last_log = -math.inf
+        finish_speed = min(CORNER_FINISH_SPEED_MPS, self.settings.cruise_mps)
         print(f'G1_INSPECT_EDGE_START box={box.name} from={index + 1} to={index + 2}', flush=True)
         while True:
             sensors, pose = self.read()
@@ -660,8 +661,15 @@ class InspectionMission:
             sample = self.scan()
             surface = self.observe_surface(observations, sample, seed, yaw, (-1.4, 2.5), pose, surface)
             pose_time = rospy.Time.now().to_sec()
-            remaining = run.remaining(position) if corner is not None and run is not None else math.inf
-            near_corner = last_corner_surface is not None and remaining <= CORNER_FINISH_DISTANCE_M
+            remaining = math.inf
+            finish_distance = MIN_CORNER_FINISH_DISTANCE_M
+            if last_corner_surface is not None:
+                remaining = run.remaining(position)
+                # An outside turn parks the axle past the box corner. Cover that
+                # offset and braking travel while the side panel leaves view.
+                turn_offset = min(self.settings.offset, run.remaining(corner))
+                finish_distance = max(finish_distance, turn_offset + face_stopping_distance(finish_speed))
+            near_corner = remaining <= finish_distance
             if near_corner and surface is not None:
                 if (abs(angle_delta(surface.yaw, last_corner_surface.yaw)) > .17
                         or abs(surface.distance(position) - last_corner_surface.distance(position)) > .12):
@@ -671,22 +679,31 @@ class InspectionMission:
             # The side panel can leave the fitting window just before an outside turn.
             # Finish only against confirmed geometry while paired scans and the live grid are available.
             corner_finish = False
-            if near_corner and not self.fresh_surface(surface) and self.last_scan_sample is not None:
-                scan_stamp = self.last_scan_sample[0]
+            reason = 'waiting for fresh and consistent box face'
+            if last_corner_surface is not None and not self.fresh_surface(surface):
+                scan_age = math.inf if self.last_scan_sample is None else pose_time - self.last_scan_sample[0]
+                surface_age = pose_time - last_corner_surface.stamp
                 gap = last_corner_surface.gap(position, pose[2])
-                corner_finish = (
-                    -.08 <= pose_time - scan_stamp <= self.settings.scan_grace_s
-                    and 0. <= pose_time - last_corner_surface.stamp <= CORNER_FINISH_SURFACE_AGE_S
-                    and self.settings.gap_min_m - .06 <= gap <= self.settings.gap_max_m + .15
-                    and abs(angle_delta(last_corner_surface.yaw, pose[2])) <= .20
-                )
-            if not self.wait_for_surface(surface, sensors, corner_finish=corner_finish):
+                finish_time = finish_distance / finish_speed + self.settings.scan_grace_s + 2.
+                if not near_corner:
+                    reason = 'box face lost before the confirmed corner approach'
+                elif not -.08 <= scan_age <= self.settings.scan_grace_s:
+                    reason = 'corner approach waiting for fresh pose-paired LiDAR'
+                elif not 0. <= surface_age <= finish_time:
+                    reason = 'corner approach waiting for an updated box face'
+                elif (not self.settings.gap_min_m - .06 <= gap <= self.settings.gap_max_m + .15
+                      or abs(angle_delta(last_corner_surface.yaw, pose[2])) > .20):
+                    reason = 'corner approach outside the expected gap or heading'
+                else:
+                    corner_finish = True
+            if not self.wait_for_surface(surface, sensors, corner_finish=corner_finish, reason=reason):
                 wall_extent = None
                 corners.clear()
                 continue
             if corner_finish and not finishing_corner:
                 print(f'G1_INSPECT_CORNER_FINISH phase={self.phase} remaining_m={remaining:.3f} '
-                      f'surface_age_s={pose_time - last_corner_surface.stamp:.3f}', flush=True)
+                      f'limit_m={finish_distance:.3f} gap_m={gap:.3f} surface_age_s={surface_age:.3f} '
+                      f'scan_age_s={scan_age:.3f}', flush=True)
             finishing_corner = corner_finish
 
             if not corner_finish and sample is not None and surface.stamp == sample[0]:
@@ -776,8 +793,7 @@ class InspectionMission:
                 surface = last_corner_surface
                 remaining = run.remaining(position)
                 heading_error = angle_delta(surface.yaw, pose[2])
-                command.linear.x = min(CORNER_FINISH_SPEED_MPS, self.settings.cruise_mps,
-                                       max(.045, .75 * remaining))
+                command.linear.x = min(finish_speed, max(.045, .75 * remaining))
                 command.angular.z = max(-.08, min(.08, .75 * heading_error)) if abs(heading_error) > .025 else 0.
                 run.control_gap = surface.gap(position, pose[2])
             else:
