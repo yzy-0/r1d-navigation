@@ -153,7 +153,7 @@ class InspectionGeometryTest(unittest.TestCase):
         corner = face_end(np.vstack((wall, behind)), (0., -.55, -.047), surface, (0., 0.))
         self.assertLess(math.dist(corner, (.36, 0.)), .10)
 
-    def test_turn_advance_moves_five_centimeters_in_the_incoming_heading(self):
+    def test_turn_advance_moves_eight_centimeters_in_the_incoming_heading(self):
         corner = (2., -3.)
         settings = InspectionSettings()
         for yaw in (0., .84, -2.27):
@@ -163,7 +163,7 @@ class InspectionGeometryTest(unittest.TestCase):
                 advance_m=settings.corner_advance_m,
             ))
             displacement = advanced - original
-            self.assertAlmostEqual(displacement @ direction(yaw), .05)
+            self.assertAlmostEqual(displacement @ direction(yaw), .08)
             self.assertAlmostEqual(displacement @ left(yaw), 0.)
 
     def test_requires_three_stable_observations(self):

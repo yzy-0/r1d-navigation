@@ -40,7 +40,7 @@ class InspectionSettings:
     scan_grace_s: float = .65
     approach_handoff_m: float = .25
     turn_tolerance_rad: float = .055
-    corner_advance_m: float = .05
+    corner_advance_m: float = .08
 
     @property
     def gap_band(self):
