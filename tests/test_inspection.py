@@ -328,7 +328,7 @@ class InspectionMissionTest(unittest.TestCase):
         self.position = np.array((target - .50, -.64))
         self.yaw = 0.
         self.guard.edge_surface = Surface((0., 0.), 0., self.now)
-        box = Container('box', (0., -.50), ((0., 0.), (1.50, 0.), (1.50, 3.), (0., 3.)))
+        box = Container('box', (0., -.50), ((8., 7.), (9.50, 7.), (9.50, 10.), (8., 10.)))
         points = self.panel((0., 0.), (1.50, 0.))
         last_face_at = self.now + .24
 
