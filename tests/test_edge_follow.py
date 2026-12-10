@@ -88,6 +88,17 @@ class EdgeFollowTest(unittest.TestCase):
         self.assertNotEqual(turn, 0.)
         self.assertEqual(run.motion((1.2, (6., 0.), 0.), surface, 1.2, 1.2), (0., 0.))
 
+    def test_inspection_stops_forward_motion_after_large_yaw_divergence(self):
+        surface = Surface((0., .55), 0., 1.)
+        pose = (1., (0., 0.), 0.)
+        run = EdgeRun((6., 0.), pose, surface, 1., target_gap=.30,
+                      gap_band=(.18, .34), strict=False)
+
+        speed, turn = run.motion((1.1, (1., 0.), 2.1), surface, 1.1, 1.1)
+
+        self.assertEqual(speed, 0.)
+        self.assertLess(turn, 0.)
+
     def test_short_dropout_reduces_speed_and_long_dropout_stops(self):
         surface = Surface((0., .42), 0., 1.)
         run = EdgeRun((5.53, 0.), (1., (0., 0.), 0.), surface, 1.)
