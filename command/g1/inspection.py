@@ -40,6 +40,7 @@ class InspectionSettings:
     scan_grace_s: float = .65
     approach_handoff_m: float = .25
     turn_tolerance_rad: float = .055
+    corner_advance_m: float = .05
 
     @property
     def gap_band(self):
@@ -79,8 +80,9 @@ def load_inspection(path):
     if isinstance(records, dict):
         settings = InspectionSettings(**records.get('settings', {}))
         records = records.get('containers')
-    if (not all(type(value) in (int, float) and math.isfinite(value) and value > 0.
-                for value in vars(settings).values())
+    if (not all(type(value) in (int, float) and math.isfinite(value)
+                and value >= 0. and (value > 0. or name == 'corner_advance_m')
+                for name, value in vars(settings).items())
             or not .06 <= settings.gap_min_m <= settings.target_gap_m <= settings.gap_max_m
             or settings.cruise_mps > FACE_FAST_APPROACH_MPS or settings.scan_grace_s > 1.
             or settings.turn_tolerance_rad > .20):
@@ -240,9 +242,10 @@ def confirmed_corner(observations):
     return midpoint if all(math.dist(point, midpoint) <= .18 for point in points) else None
 
 
-def outside_turn(corner, current_yaw, next_yaw, offset=OFFSET_M):
+def outside_turn(corner, current_yaw, next_yaw, offset=OFFSET_M, *, advance_m=0.):
     normals = np.array([left(current_yaw), left(next_yaw)])
-    return tuple(np.asarray(corner) + np.linalg.solve(normals, [-offset, -offset]))
+    target = np.asarray(corner) + np.linalg.solve(normals, [-offset, -offset])
+    return tuple(target + advance_m * direction(current_yaw))
 
 
 def supported_face_station(points, surface, position, axis, *, start_ahead=0.):

@@ -153,6 +153,19 @@ class InspectionGeometryTest(unittest.TestCase):
         corner = face_end(np.vstack((wall, behind)), (0., -.55, -.047), surface, (0., 0.))
         self.assertLess(math.dist(corner, (.36, 0.)), .10)
 
+    def test_turn_advance_moves_five_centimeters_in_the_incoming_heading(self):
+        corner = (2., -3.)
+        settings = InspectionSettings()
+        for yaw in (0., .84, -2.27):
+            original = np.asarray(outside_turn(corner, yaw, yaw + math.pi / 2., settings.offset))
+            advanced = np.asarray(outside_turn(
+                corner, yaw, yaw + math.pi / 2., settings.offset,
+                advance_m=settings.corner_advance_m,
+            ))
+            displacement = advanced - original
+            self.assertAlmostEqual(displacement @ direction(yaw), .05)
+            self.assertAlmostEqual(displacement @ left(yaw), 0.)
+
     def test_requires_three_stable_observations(self):
         samples = deque([(0., (1., 1.)), (.10, (1.04, .98)), (.21, (2., 3.))], maxlen=3)
         self.assertIsNone(confirmed_corner(samples))
@@ -310,7 +323,7 @@ class InspectionMissionTest(unittest.TestCase):
         self.assertEqual(observed, [(True, False)])
 
     def test_edge_finishes_at_confirmed_corner_during_face_fit_dropout(self):
-        target = 1.50 + self.mission.settings.offset
+        target = 1.50 + self.mission.settings.offset + self.mission.settings.corner_advance_m
         # Field run DfugJb lost the fit with 0.42–0.45 m still to the turn.
         self.position = np.array((target - .50, -.64))
         self.yaw = 0.

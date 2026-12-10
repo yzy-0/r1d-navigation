@@ -9,7 +9,8 @@
     "initial_corner_search_m": 1.40,
     "scan_grace_s": 0.65,
     "approach_handoff_m": 0.25,
-    "turn_tolerance_rad": 0.055
+    "turn_tolerance_rad": 0.055,
+    "corner_advance_m": 0.05
   },
   "containers": [
     {

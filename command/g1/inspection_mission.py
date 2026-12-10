@@ -647,7 +647,8 @@ class InspectionMission:
         last_log = -math.inf
         last_corner_candidate_log = -math.inf
         finish_speed = min(CORNER_FINISH_SPEED_MPS, self.settings.cruise_mps)
-        print(f'G1_INSPECT_EDGE_START box={box.name} from={index + 1} to={index + 2}', flush=True)
+        print(f'G1_INSPECT_EDGE_START box={box.name} from={index + 1} to={index + 2} '
+              f'corner_advance_m={self.settings.corner_advance_m if index < 2 else 0.:.3f}', flush=True)
         while True:
             sensors, pose = self.read()
             if epoch != self.pose_epoch:
@@ -670,7 +671,8 @@ class InspectionMission:
                 remaining = run.remaining(position)
                 # An outside turn parks the axle past the box corner. Cover that
                 # offset and braking travel while the side panel leaves view.
-                turn_offset = min(self.settings.offset, run.remaining(corner))
+                turn_offset = min(self.settings.offset + self.settings.corner_advance_m,
+                                  run.remaining(corner))
                 finish_distance = max(finish_distance, turn_offset + face_stopping_distance(finish_speed))
             near_corner = remaining <= finish_distance
             if near_corner and surface is not None:
@@ -779,7 +781,8 @@ class InspectionMission:
             if corner is not None:
                 if not corner_finish:
                     last_corner_surface = surface
-                target = (outside_turn(corner, yaw, next_heading, self.settings.offset) if index < 2
+                target = (outside_turn(corner, yaw, next_heading, self.settings.offset,
+                                       advance_m=self.settings.corner_advance_m) if index < 2
                           else tuple(np.asarray(corner) - self.settings.offset * left(yaw)))
                 self.resume('corner')
             elif wall_extent is not None and wall_extent - station > BODY_FRONT + .02:
