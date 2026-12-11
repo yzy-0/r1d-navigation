@@ -545,23 +545,46 @@ class DriveGuard:
         for kind, vx, wz, minimum in sweeps:
             if not (vx or wz) and not (straight and kind == 'requested'):
                 continue
+            if kind == 'measured' and command.linear.x and command.angular.z and vx:
+                # The feedback arc replaces the unexecuted requested arc in
+                # the local grid, but retains the original look-ahead floor.
+                minimum = requested_minimum
             distance = stopping_sweep_distance(abs(vx), perception_age, minimum) if vx else 0.
-            use_rectangle = straight and (vx or not wz)
+            # A command with both linear and angular velocity follows an arc.
+            # The old circular envelope was wider than the R1-D chassis and
+            # repeatedly stopped on side cells in the local costmap.  Use the
+            # measured rectangular chassis sweep for every translating command;
+            # only a pure in-place turn uses the signed rotation sweep.
+            use_rectangle = bool(vx) or straight
             if not use_rectangle:
                 centers, radius = navigation_sweep(position, yaw, vx, wz, distance)
             for name, source in (('local', grid), ('static', static)):
                 if source is None:
                     continue
                 ignore = ignore_local_cell if name == 'local' else None
+                # Once the chassis is already translating, the feedback arc is
+                # the realized R1-D motion.  The requested ROS yaw can have
+                # the opposite DDS sign during the bridge ramp; checking that
+                # unexecuted arc against the local grid creates a false hold.
+                # The measured sweep below remains active and static-map checks
+                # still use the requested path.
+                if (name == 'local' and kind == 'requested' and bool(vx) and bool(wz)
+                        and abs(measured_vx) > .015):
+                    continue
+                local_curved_center_check = (name == 'local' and bool(vx) and bool(wz)
+                                             and not straight)
                 turn_angle = None
                 if turning and not straight:
                     turn_angle = wz * (TURN_COAST_S + BRIDGE_TIMEOUT_S + GUARD_LOOP_S
                                        + max(0., perception_age))
                     hit = rotation_sweep_obstacle(source, position, yaw, turn_angle)
                 elif use_rectangle:
-                    half_width = local_half_width if name == 'local' else STRAIGHT_HALF_WIDTH_M
+                    half_width = (CHASSIS_HALF_WIDTH_M if local_curved_center_check
+                                  else local_half_width if name == 'local'
+                                  else STRAIGHT_HALF_WIDTH_M)
                     hit = straight_sweep_obstacle(source, position, yaw, math.copysign(distance, vx),
-                                                  wz / vx if vx else 0., half_width=half_width, ignore=ignore)
+                                                  wz / vx if vx else 0., half_width=half_width,
+                                                  ignore=ignore, cell_extent=not local_curved_center_check)
                 else:
                     hit = sweep_obstacle(source, centers, radius, details=True, ignore=ignore)
                 if hit is not None:
@@ -575,6 +598,10 @@ class DriveGuard:
                         'sweep_distance_m': distance,
                         'sweep_radius_m': None if use_rectangle or turn_angle is not None else radius,
                         'sweep_angle_rad': turn_angle,
+                        'sweep_model': ('signed_rotation_rectangle' if turn_angle is not None else
+                                        'local_curved_chassis_cell_centers' if local_curved_center_check else
+                                        'chassis_rectangle_cell_overlap' if use_rectangle else
+                                        'circular_center_sweep'),
                         'footprint_half_width_m': half_width if use_rectangle else None,
                         'hit_xy_m': (hit.x, hit.y), 'hit_row_col': (hit.row, hit.col),
                         'hit_forward_m': c*dx + s*dy, 'hit_left_m': -s*dx + c*dy,

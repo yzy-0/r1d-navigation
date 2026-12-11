@@ -64,7 +64,8 @@ def turn_clear(grid, x, y):
 
 
 def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0., *,
-                            half_width=STRAIGHT_HALF_WIDTH_M, ignore=None):
+                            half_width=STRAIGHT_HALF_WIDTH_M, ignore=None,
+                            cell_extent=True):
     """Check occupied cell squares against the padded chassis along the arc."""
     length = (STRAIGHT_FRONT_M + STRAIGHT_REAR_M) / 2.
     body_center = (STRAIGHT_FRONT_M - STRAIGHT_REAR_M) / 2.
@@ -100,7 +101,8 @@ def straight_sweep_obstacle(grid, position, yaw, distance, curvature=0., *,
         length += abs(distance) / 2.
         width = half_width
 
-    return rectangle_sweep_hit(grid, poses, length, width, ignore)
+    return rectangle_sweep_hit(grid, poses, length, width, ignore,
+                               cell_extent=cell_extent)
 
 
 def rotation_sweep_obstacle(grid, position, yaw, angle):
@@ -120,22 +122,29 @@ def rotation_sweep_obstacle(grid, position, yaw, angle):
                                STRAIGHT_HALF_WIDTH_M + margin)
 
 
-def rectangle_sweep_hit(grid, poses, length, width, ignore=None):
+def rectangle_sweep_hit(grid, poses, length, width, ignore=None, *, cell_extent=True):
     info = grid.info
     res = info.resolution
     if not math.isfinite(res) or res <= 0.:
         raise ValueError('invalid sweep grid resolution')
     origin = info.origin.position
     half_cell = res / 2.
+    # Costmap cells are already an observation/inflation aggregate.  For the
+    # live local grid during a curved chassis sweep, use the cell centre as the
+    # measured obstacle location.  Expanding every cell by half a resolution
+    # turns a side-adjacent cell into a false chassis collision.  Static maps
+    # and pure in-place turns keep the conservative cell-square overlap.
+    cell_margin = half_cell if cell_extent else 0.
     for index, (cx, cy, heading) in enumerate(poses):
         c, s = math.cos(heading), math.sin(heading)
         extent_x = abs(c)*length + abs(s)*width
         extent_y = abs(s)*length + abs(c)*width
-        cell_extent = half_cell * (abs(c) + abs(s))
-        col_min = math.ceil((cx - extent_x - origin.x) / res) - 1
-        col_max = math.floor((cx + extent_x - origin.x) / res)
-        row_min = math.ceil((cy - extent_y - origin.y) / res) - 1
-        row_max = math.floor((cy + extent_y - origin.y) / res)
+        rotated_cell_extent = half_cell * (abs(c) + abs(s))
+        axis_margin = rotated_cell_extent if cell_extent else 0.
+        col_min = math.ceil((cx - extent_x - cell_margin - origin.x) / res) - 1
+        col_max = math.floor((cx + extent_x + cell_margin - origin.x) / res)
+        row_min = math.ceil((cy - extent_y - cell_margin - origin.y) / res) - 1
+        row_max = math.floor((cy + extent_y + cell_margin - origin.y) / res)
         for row in range(row_min, row_max + 1):
             y = origin.y + (row + .5) * res
             for col in range(col_min, col_max + 1):
@@ -146,9 +155,9 @@ def rectangle_sweep_hit(grid, poses, length, width, ignore=None):
                         continue
                 x = origin.x + (col + .5) * res
                 dx, dy = x - cx, y - cy
-                if (abs(dx) <= extent_x + half_cell and abs(dy) <= extent_y + half_cell
-                        and abs(c*dx + s*dy) <= length + cell_extent
-                        and abs(-s*dx + c*dy) <= width + cell_extent):
+                if (abs(dx) <= extent_x + cell_margin and abs(dy) <= extent_y + cell_margin
+                        and abs(c*dx + s*dy) <= length + axis_margin
+                        and abs(-s*dx + c*dy) <= width + axis_margin):
                     if ignore is None or not ignore(x, y, occupancy):
                         return SweepHit(x, y, row, col, occupancy, index)
     return None

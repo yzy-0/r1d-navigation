@@ -1,4 +1,5 @@
 import importlib.util
+import math
 from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
@@ -71,6 +72,44 @@ class DriveGuardTurnTest(unittest.TestCase):
                 problem = self.guard.navigation_clearance_problem(
                     single_cell(.16, .31, occupancy), None, (0., 0.), 0.,
                     requested, Twist(), .5,
+                )
+                self.assertIsNotNone(problem)
+
+    def test_field_curved_turn_ignores_local_side_cell_outside_chassis(self):
+        # Captured from r1d-g1-drive.6EXfPK: the old circular 0.3125 m
+        # envelope hit this local cell although the R1-D chassis centreline
+        # stayed outside it during the requested arc.
+        position = (-6.021663887172828, 2.5343995489361615)
+        yaw = 2.3326869164234902
+        grid = single_cell(-5.924999961629496, 3.025000044330951)
+        requested = Twist()
+        requested.linear.x = .07806881334722682
+        requested.angular.z = -.18
+        feedback = Twist()
+        feedback.linear.x = .043839555233716965
+        feedback.angular.z = -.03446524142218994
+
+        problem = self.guard.navigation_clearance_problem(
+            grid, None, position, yaw, requested, feedback, .03,
+        )
+        self.assertIsNone(problem)
+
+    def test_field_curved_turn_still_blocks_cells_inside_measured_chassis_sweep(self):
+        position = (-6.021663887172828, 2.5343995489361615)
+        yaw = 2.3326869164234902
+        requested = Twist()
+        requested.linear.x = .07806881334722682
+        requested.angular.z = -.18
+        feedback = Twist()
+        feedback.linear.x = .043839555233716965
+        feedback.angular.z = -.03446524142218994
+
+        for occupancy in (100, -1):
+            grid = single_cell(position[0] + .20 * math.cos(yaw),
+                               position[1] + .20 * math.sin(yaw), occupancy)
+            with self.subTest(occupancy=occupancy):
+                problem = self.guard.navigation_clearance_problem(
+                    grid, None, position, yaw, requested, feedback, .03,
                 )
                 self.assertIsNotNone(problem)
 
