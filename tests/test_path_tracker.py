@@ -63,6 +63,32 @@ class PathTrackerTest(unittest.TestCase):
         self.assertEqual(vx, 0.)
         self.assertAlmostEqual(wz, .091)
 
+    def test_replan_releases_the_old_heading_when_new_path_is_already_aligned(self):
+        position = (-3.88, 1.38)
+        yaw = -2.63
+        self.path.lookahead = lambda *_: (0., (-4.38, 1.35))
+        self.tracker.command(1, 30, self.path, position, -2., 0., 7., False)
+        self.assertIsNotNone(self.tracker.turn_heading)
+        self.path.lookahead = lambda *_: (0., (-4.35, 1.20))
+
+        vx, wz = self.tracker.command(1, 34, self.path, position, yaw, 0., 7., False)
+
+        self.assertGreater(vx, 0.)
+        self.assertIsNone(self.tracker.turn_heading)
+        self.assertEqual(self.tracker.diagnostic_values['state'], 'PATH_TRACKING')
+        self.assertEqual(self.tracker.diagnostic_events[0]['event'], 'PATH_TURN_REPLAN')
+
+    def test_replan_updates_the_heading_while_a_large_turn_is_still_needed(self):
+        self.path.lookahead = lambda *_: (0., (0., 1.))
+        self.tracker.command(1, 30, self.path, (0., 0.), 0., 0., 7., False)
+        self.path.lookahead = lambda *_: (0., (0., -1.))
+
+        vx, wz = self.tracker.command(1, 32, self.path, (0., 0.), 0., 0., 7., False)
+
+        self.assertEqual(vx, 0.)
+        self.assertLess(wz, 0.)
+        self.assertAlmostEqual(self.tracker.turn_heading, -1.5707963267948966)
+
 
 if __name__ == "__main__":
     unittest.main()

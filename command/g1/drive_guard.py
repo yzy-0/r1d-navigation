@@ -554,7 +554,7 @@ class DriveGuard:
                     continue
                 ignore = ignore_local_cell if name == 'local' else None
                 turn_angle = None
-                if turning and not straight and name == 'static':
+                if turning and not straight:
                     turn_angle = wz * (TURN_COAST_S + BRIDGE_TIMEOUT_S + GUARD_LOOP_S
                                        + max(0., perception_age))
                     hit = rotation_sweep_obstacle(source, position, yaw, turn_angle)
@@ -583,16 +583,6 @@ class DriveGuard:
                         'hit_overlap_at_m': None if use_rectangle else arc_step * hit.center_index,
                     }
         return None
-
-    def turn_exit_clearance_problem(self, grid, static, position, target_heading,
-                                    perception_age):
-        """Require a clear forward corridor after a path-directed in-place turn."""
-        probe = Twist()
-        probe.linear.x = .05
-        return self.navigation_clearance_problem(
-            grid, static, position, target_heading, probe, Twist(), perception_age,
-            requested_minimum=.55, straight=True,
-        )
 
     def check_straight_clearance(self, sensors, static, pose, command, straight, *, phase='drive'):
         pose_stamp, position, yaw = pose
@@ -1138,33 +1128,6 @@ class DriveGuard:
         perception_age = max((now - sensors[key].header.stamp).to_sec() for key in ('grid', 'cloud'))
         clearance = self.navigation_clearance_problem(sensors['grid'], static, position, yaw,
                                                       command, feedback, perception_age)
-        turn_exit_heading = None
-        if (clearance is not None and clearance[0] != FOOTPRINT_OCCUPIED
-                and not command.linear.x and abs(command.angular.z) > .01
-                and self.stationary(sensors['feedback'])
-                and controller.get('mode') in ('ROTATING', 'ENDPOINT_ALIGNMENT')):
-            turn_state = self.tracker.diagnostic_values
-            turn_exit_heading = turn_state.get('locked_heading_rad')
-            if turn_exit_heading is None:
-                turn_exit_heading = turn_state.get('target_heading_rad')
-            if turn_exit_heading is None and controller.get('mode') == 'ENDPOINT_ALIGNMENT':
-                turn_exit_heading = final_yaw
-            if (turn_exit_heading is not None
-                    and angle_delta(turn_exit_heading, yaw) * command.angular.z > 0.):
-                exit_problem = self.turn_exit_clearance_problem(
-                    sensors['grid'], static, position, turn_exit_heading, perception_age,
-                )
-                if exit_problem is None:
-                    _, turn_hit = clearance
-                    self.queue_sweep_log(
-                        'turn_exit_clear', stamp, trajectory, controller.get('mode'),
-                        execution.get('route_occupied'), position, yaw, now, sensors,
-                        command, turn_hit, command, None,
-                    )
-                    print(f'G1_TURN_EXIT_CLEAR goal_stamp={stamp} traj_id={trajectory} '
-                          f'exit_heading_rad={turn_exit_heading:.3f} '
-                          f'corridor_m=0.55 initial_grid={turn_hit.get("grid")}', flush=True)
-                    clearance = None
         problem = None
         turn_heading = None
         if clearance is not None:

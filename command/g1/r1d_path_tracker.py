@@ -111,6 +111,13 @@ class PathTracker:
                 self.reset_turn()
                 self.goal_alignment = False
                 self.goal_outside_since = None
+            elif not self.goal_alignment:
+                if self.turn_heading is not None:
+                    self.diagnostic_events.append({
+                        'event': 'PATH_TURN_REPLAN', 'previous_traj_id': self.identity[1],
+                        'traj_id': trajectory, 'previous_heading_rad': self.turn_heading,
+                    })
+                self.reset_turn()
             self.identity, self.station = identity, None
 
         if self.goal_alignment and goal_distance > GOAL_ALIGNMENT_EXIT_DISTANCE:
