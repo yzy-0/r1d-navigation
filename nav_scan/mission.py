@@ -41,10 +41,11 @@ class NavigationScanMission(InspectionMission):
         if (self.scan_session.started and not self.scan_session.complete
                 and getattr(self.guard, 'teleop_state', 'AUTO') != 'AUTO'):
             raise RuntimeError('Remote takeover interrupted integrated task')
-        if self.scan_session.command == 'finish':
-            self.scan_session.tick_control()
-        else:
-            self.scan_session.tick()
+        if not self.scan_session.complete:
+            if self.scan_session.command == 'finish':
+                self.scan_session.tick_control()
+            else:
+                self.scan_session.tick()
 
     def _restart_return_bridge(self, exit_code):
         if self.return_bridge_restarts >= self.return_bridge_restart_limit:

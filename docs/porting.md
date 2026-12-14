@@ -153,7 +153,7 @@ bash start.sh --run
 
 联动扫描在 2、3、4 号角按现有提前距离暂停，转向后恢复。日志 `G1_INSPECT_EDGE_DONE from=4 to=1` 表示最后一面已走完，`NAV_SCAN_STOWED` 表示扫描机构确认收起，随后切换到普通底盘桥返航。`G1_INSPECT_RETURN_DONE` 记录到达误差，`STOP_CONFIRMED` 确认停稳。
 
-返航阶段如果底盘桥进程意外退出，联动任务会保留当前返航目标并尝试重启底盘桥，最多重试两次。`NAV_SCAN_RETURN_BRIDGE_RESTART` 会记录退出码、最后位姿、目标和剩余距离，`NAV_SCAN_RETURN_BRIDGE_RESTORED` 表示 ROS 指令连接恢复。若桥保持运行但 ROS 指令连接连续两秒未恢复，或桥连续退出超过重试次数，任务会明确报错并停止，不会误报返航成功。规划器的无路线错误仍会重发返航目标，需结合 `G1_INSPECT_RETURN_DIAG` 与 planner 日志区分地图不可达和桥进程故障。
+扫描器确认收起后，返航循环不再轮询扫描会话，避免扫描子进程结束或状态过期连带中止返航。返航阶段如果底盘桥进程意外退出，联动任务会保留当前返航目标并尝试重启底盘桥，最多重试两次。`NAV_SCAN_RETURN_BRIDGE_RESTART` 会记录退出码、最后位姿、目标和剩余距离，`NAV_SCAN_RETURN_BRIDGE_RESTORED` 表示 ROS 指令连接恢复。若桥保持运行但 ROS 指令连接连续两秒未恢复，或桥连续退出超过重试次数，任务会明确报错并停止，不会误报返航成功。规划器的无路线错误仍会重发返航目标，需结合 `G1_INSPECT_RETURN_DIAG` 与 planner 日志区分地图不可达和桥进程故障。
 
 ### 摇杆接管和续走
 

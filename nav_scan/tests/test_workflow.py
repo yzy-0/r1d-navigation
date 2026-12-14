@@ -134,6 +134,20 @@ class WorkflowTest(unittest.TestCase):
             log_name="return-bridge-restart-1.log")
         self.assertEqual(nav.return_bridge_restarts, 1)
         self.assertIsNone(nav.return_bridge_disconnected_since)
+        scanner.tick.assert_not_called()
+
+    def test_stowed_scanner_is_not_polled_during_return(self):
+        scanner = FakeSession()
+        scanner.complete = True
+        scanner.command = "finish"
+        scanner.tick_control = Mock()
+        nav = NavigationScanMission(None, types.SimpleNamespace(poll=lambda: None), None,
+                                    None, scanner, "/return-bridge")
+        nav.phase = "return_home"
+
+        nav.check_session()
+
+        scanner.tick_control.assert_not_called()
 
     def test_return_leg_stops_after_bounded_bridge_restarts(self):
         scanner = FakeSession()
