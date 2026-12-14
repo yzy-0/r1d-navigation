@@ -16,13 +16,16 @@ from inspection import (
     direction, face_approach_command, face_end, face_intersection, face_stopping_distance,
     fit_face, left, outside_turn, supported_face_station,
 )
-from r1d_path_tracker import GOAL_ALIGNMENT_ENTRY_DISTANCE, GOAL_HEADING, angle_delta
+from r1d_path_tracker import GOAL_ALIGNMENT_ENTRY_DISTANCE, GOAL_HEADING, angle_delta, return_vector
 
 
 LOOP_S = .035
 POSE_CHECK_S = 2.
 APPROACH_STALL_S = 5.
 APPROACH_LOCAL_END_GRACE_S = 1.25
+RETURN_MAX_ATTEMPTS = 3
+RETURN_NO_PROGRESS_S = 25.
+RETURN_INPUT_TIMEOUT_S = 8.
 MIN_CORNER_FINISH_DISTANCE_M = .30
 CORNER_FINISH_SPEED_MPS = .08
 
@@ -101,10 +104,14 @@ class InspectionMission:
             self.last_scan = None
             self.teleop_state_seen = teleop_state
         stable_frames = 0
+        started = time.monotonic()
         if reset:
             self.previous_pose = None
         while True:
             self.check_session()
+            if self.phase == 'return_home' and time.monotonic() - started >= RETURN_INPUT_TIMEOUT_S:
+                self.send(Twist())
+                raise RuntimeError('return localization or feedback did not recover')
             try:
                 sensors = self.guard.perception()
                 pose = self.guard.local_state(sensors, max_feedback_speed=math.inf, max_feedback_yaw=math.inf)
@@ -238,7 +245,10 @@ class InspectionMission:
 
     def settle(self):
         since = None
+        started = time.monotonic()
         while not rospy.is_shutdown() and not self.guard.cutoff:
+            if self.phase == 'return_home' and time.monotonic() - started >= 5.:
+                raise RuntimeError('return chassis did not reach confirmed stop before timeout')
             sensors, pose = self.read()
             if self.guard.stationary(sensors['feedback']):
                 stamp = sensors['feedback'].header.stamp
@@ -278,7 +288,21 @@ class InspectionMission:
         attempt = 0
         while True:
             attempt += 1
-            self.read()
+            _, (_, xy, yaw) = self.read()
+            if box is None:
+                plan_xy = target_xy
+                delta = return_vector(xy, yaw, target_xy, target_yaw)
+                if math.dist(xy, target_xy) < 1. and abs(delta) > .20:
+                    # Ask G1 for a path to the pre-turn position, keeping the
+                    # actual home and final heading unchanged for acceptance.
+                    approach_yaw = math.atan2(delta.imag, delta.real)
+                    offset = return_vector(target_xy, approach_yaw, target_xy, target_yaw)
+                    candidate = (target_xy[0] + offset.real, target_xy[1] + offset.imag)
+                    if static_clear(self.guard.samples['map'][1], *candidate):
+                        plan_xy = candidate
+                        print(f'{event}_PRETURN target={target_xy} plan_xy={plan_xy} '
+                              f'projected_error_m={abs(delta):.3f}', flush=True)
+                goal.pose.position.x, goal.pose.position.y = plan_xy
             goal.header.stamp = rospy.Time.now()
             stamp = goal.header.stamp.to_nsec()
             self.guard.previous_pose = None
@@ -290,6 +314,10 @@ class InspectionMission:
                 return
             self.guard.goal = None
             _, stopped_position, _ = self.settle()
+            if box is None:
+                self.ramp.reset()
+                if attempt >= RETURN_MAX_ATTEMPTS:
+                    raise RuntimeError(f'return attempts exhausted after {attempt} goals at {stopped_position}')
             print(f'{event}_REPLAN {label} previous_goal_stamp={stamp} '
                   f'next_attempt={attempt + 1} from_xy={stopped_position}', flush=True)
             retry_at = time.monotonic() + 1.
@@ -310,6 +338,7 @@ class InspectionMission:
         self.send(Twist())
         _, position, yaw = self.settle()
         distance = math.dist(position, target_xy)
+        checked_distance = abs(return_vector(position, yaw, target_xy, target_yaw))
         heading_error = abs(angle_delta(target_yaw, yaw))
         if (distance > GOAL_ALIGNMENT_ENTRY_DISTANCE or heading_error > GOAL_HEADING
                 or getattr(self.guard, 'teleop_state', 'AUTO') != 'AUTO'):
@@ -317,7 +346,7 @@ class InspectionMission:
         self.guard.goal = None
         self.ramp.reset()
         print(f'G1_INSPECT_RETURN_DONE xy={position} error_m={distance:.3f} '
-              f'yaw_error_rad={heading_error:.3f}', flush=True)
+              f'projected_error_m={checked_distance:.3f} yaw_error_rad={heading_error:.3f}', flush=True)
         return True
 
     def finish_approach(self, box):
@@ -342,6 +371,11 @@ class InspectionMission:
 
     def follow_navigation(self, target_xy, target_yaw, box, stamp, event, label):
         sent_at = time.monotonic()
+        progress_at = sent_at
+        best_distance = math.inf
+        best_heading = math.inf
+        waiting_since = None
+        resume_since = None
         stalled_since = None
         stalled_trajectory = None
         local_end_since = None
@@ -354,6 +388,9 @@ class InspectionMission:
                 sent_at = time.monotonic()
                 stalled_since = None
                 stalled_trajectory = None
+                local_end_since = waiting_since = None
+                best_distance = best_heading = math.inf
+                progress_at = sent_at
                 last_state = None
                 self.guard.previous_pose = None
                 print(f'{event}_TELEOP_REPLAN {label} '
@@ -364,6 +401,21 @@ class InspectionMission:
             if self.finish_navigation(pose, target_xy, target_yaw, box):
                 return True
             requested = self.guard.command()
+            teleop = getattr(self.guard, 'teleop_state', 'AUTO')
+            if box is None and teleop != 'AUTO':
+                self.ramp.reset()
+                self.send(Twist())
+                if teleop == 'MANUAL':
+                    resume_since = None
+                elif resume_since is None:
+                    resume_since = time.monotonic()
+                elif time.monotonic() - resume_since >= RETURN_NO_PROGRESS_S:
+                    raise RuntimeError(f'return bridge did not resume autonomous control: {teleop}')
+                sent_at = progress_at = time.monotonic()
+                waiting_since = local_end_since = stalled_since = None
+                best_distance = best_heading = math.inf
+                continue
+            resume_since = None
             if self.guard.blocked_goal == stamp:
                 print(f'{event}_RETRY reason={self.guard.message}', flush=True)
                 return False
@@ -382,6 +434,37 @@ class InspectionMission:
             terminal = execution.get('termination_reason') if same_goal else None
             trajectory = execution.get('traj_id')
             tracker = self.guard.tracker.diagnostic_values
+            if box is None:
+                # Count physical progress across planner state and trajectory changes.
+                heading = abs(angle_delta(target_yaw, yaw))
+                projected = abs(return_vector(position, yaw, target_xy, target_yaw))
+                if (distance <= .32 and projected > GOAL_ALIGNMENT_ENTRY_DISTANCE and heading > GOAL_HEADING
+                        and same_goal and self.guard.goal is not None
+                        and not execution.get('temporary_goal_active')):
+                    planned = self.guard.goal.pose.position
+                    if math.dist((planned.x, planned.y), target_xy) < .01:
+                        self.send(Twist())
+                        print(f'{event}_RETRY reason=PRETURN_POSITION remaining_m={distance:.3f} '
+                              f'projected_error_m={projected:.3f}', flush=True)
+                        return False
+                if projected < best_distance - .05:
+                    best_distance = projected
+                    progress_at = now
+                if distance < 1. and heading < best_heading - .10:
+                    best_heading = heading
+                    progress_at = now
+                if self.guard.stationary(feedback) and not published_motion:
+                    if waiting_since is None:
+                        waiting_since = now
+                else:
+                    waiting_since = None
+                wait_s = now - waiting_since if waiting_since is not None else 0.
+                if wait_s >= APPROACH_STALL_S or now - progress_at >= RETURN_NO_PROGRESS_S:
+                    self.send(Twist())
+                    print(f'{event}_TIMEOUT reason={reason} wait_s={wait_s:.2f} '
+                          f'no_progress_s={now-progress_at:.2f} remaining_m={distance:.3f} '
+                          f'goal_stamp={stamp} trajectory_id={trajectory}', flush=True)
+                    return False
             local_path_end = (
                 same_goal
                 and tracker.get('path_remaining_m', math.inf) <= .12
@@ -397,7 +480,7 @@ class InspectionMission:
                     print(f'{event}_LOCAL_END {label} remaining_m={distance:.3f} '
                           f'path_remaining_m={tracker.get("path_remaining_m", math.inf):.3f} '
                           f'trajectory_id={trajectory} action=wait_for_replan', flush=True)
-            elif (abs(command.linear.x) > .04
+            elif box is None or (abs(command.linear.x) > .04
                   or abs(feedback.twist.linear.x) > .025):
                 local_end_since = None
             stalled = (not requested_motion and not published_motion and self.guard.stationary(feedback)
@@ -423,6 +506,7 @@ class InspectionMission:
                     'box': box.name if box is not None else None, 'goal_stamp_ns': stamp, 'reason': reason,
                     'pose_xy_m': position, 'yaw_rad': yaw,
                     'remaining_m': distance,
+                    'projected_error_m': projected if box is None else None,
                     'planner_fsm': execution.get('fsm_state'), 'controller_mode': controller.get('mode'),
                     'trajectory_id': trajectory, 'termination_reason': terminal,
                     'execution_progress': execution.get('execution_progress'),
@@ -432,7 +516,9 @@ class InspectionMission:
                     'guard_output': [requested.linear.x, requested.angular.z],
                     'published': [command.linear.x, command.angular.z],
                     'feedback': [feedback.twist.linear.x, feedback.twist.angular.z],
-                    'stalled_s': 0. if stalled_since is None else now - stalled_since,
+                    'stalled_s': (wait_s if box is None else
+                                  0. if stalled_since is None else now - stalled_since),
+                    'no_progress_s': now - progress_at if box is None else None,
                 }, separators=(',', ':')), flush=True)
                 last_state, last_log = state, now
             self.send(command)
@@ -900,4 +986,8 @@ class InspectionMission:
     def return_home(self, return_pose):
         self.phase = 'return_home'
         self.guard.inspection_direct_mode = False
-        self.navigate(*return_pose)
+        self.guard.return_target = return_pose
+        try:
+            self.navigate(*return_pose)
+        finally:
+            self.guard.return_target = None

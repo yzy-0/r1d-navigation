@@ -23,6 +23,15 @@ def angle_delta(a, b):
     return math.atan2(math.sin(a - b), math.cos(a - b))
 
 
+def return_vector(position, yaw, home, final_yaw):
+    """Remaining map displacement after turning to the requested yaw."""
+    # Effective odometry offset fitted to R1-D turns, not a URDF axle.
+    arm = complex(.303, -.024)
+    return (complex(*home) - complex(*position)
+            + arm * (complex(math.cos(yaw), math.sin(yaw))
+                     - complex(math.cos(final_yaw), math.sin(final_yaw))))
+
+
 class ChassisPath:
     def __init__(self, message):
         points = np.asarray([(p.x, p.y) for p in message.pos_pts], dtype=float)
@@ -103,7 +112,7 @@ class PathTracker:
         self.diagnostic_values = {'state': state, **values}
 
     def command(self, goal, trajectory, path, position, yaw, final_yaw, goal_distance, terminal,
-                pose_stamp=None):
+                pose_stamp=None, *, home=None):
         self.diagnostic_events = []
         identity = (goal, trajectory)
         if self.identity != identity:
@@ -120,7 +129,15 @@ class PathTracker:
                 self.reset_turn()
             self.identity, self.station = identity, None
 
-        if self.goal_alignment and goal_distance > GOAL_ALIGNMENT_EXIT_DISTANCE:
+        control_distance = goal_distance
+        exit_distance = GOAL_ALIGNMENT_EXIT_DISTANCE
+        if home is not None:
+            control_distance = abs(return_vector(position, yaw, home, final_yaw))
+            exit_distance = .30
+            if abs(angle_delta(final_yaw, yaw)) <= GOAL_HEADING:
+                control_distance = goal_distance
+                exit_distance = GOAL_ALIGNMENT_ENTRY_DISTANCE
+        if self.goal_alignment and control_distance > exit_distance:
             # A brief localization shift near the endpoint must not switch
             # from final yaw alignment back to steering toward the path.
             if pose_stamp is not None:
@@ -130,6 +147,7 @@ class PathTracker:
                 if pose_time - self.goal_outside_since < GOAL_ALIGNMENT_EXIT_S:
                     self.record_diagnostic(
                         'FINAL_ALIGNMENT_OUTSIDE_HOLD', goal_distance_m=goal_distance,
+                        projected_goal_distance_m=control_distance,
                         pose_stamp_s=pose_time, outside_duration_s=pose_time - self.goal_outside_since,
                         yaw_rad=yaw, target_heading_rad=final_yaw,
                         target_error_rad=angle_delta(final_yaw, yaw),
@@ -141,12 +159,14 @@ class PathTracker:
             self.goal_alignment = False
             self.record_diagnostic(
                 'FINAL_ALIGNMENT_EXIT', goal_distance_m=goal_distance,
+                projected_goal_distance_m=control_distance,
                 pose_stamp_s=pose_stamp.to_sec() if pose_stamp is not None else None,
                 outside_duration_s=outside_duration, yaw_rad=yaw,
                 target_heading_rad=final_yaw, target_error_rad=angle_delta(final_yaw, yaw),
             )
         self.goal_outside_since = None
-        if terminal and goal_distance <= GOAL_ALIGNMENT_ENTRY_DISTANCE and not self.goal_alignment:
+        entry_distance = .20 if home is not None and path is not None else GOAL_ALIGNMENT_ENTRY_DISTANCE
+        if terminal and control_distance <= entry_distance and not self.goal_alignment:
             self.reset_turn()
             self.goal_alignment = True
         if self.goal_alignment:
@@ -154,11 +174,16 @@ class PathTracker:
             command = self.turn(error, GOAL_HEADING, GOAL_TURN_MIN_RATE)
             self.record_diagnostic(
                 'FINAL_ALIGNMENT_TURN' if command[1] else 'FINAL_ALIGNMENT_COMPLETE',
-                goal_distance_m=goal_distance, pose_stamp_s=pose_stamp.to_sec() if pose_stamp else None,
+                goal_distance_m=goal_distance, projected_goal_distance_m=control_distance,
+                pose_stamp_s=pose_stamp.to_sec() if pose_stamp else None,
                 yaw_rad=yaw, target_heading_rad=final_yaw, target_error_rad=error,
                 turn_sign=self.turn_sign,
             )
             return command
+        if path is None:
+            self.record_diagnostic('WAIT_RETURN_POSITION', goal_distance_m=goal_distance,
+                                   projected_goal_distance_m=control_distance)
+            return 0., 0.
         target = path.lookahead(position, self.station)
         if target is None:
             self.record_diagnostic(
@@ -217,7 +242,7 @@ class PathTracker:
             curvature = 0.
         speed = min(CRUISE_MPS, math.sqrt(.45 * remaining))
         if terminal:
-            speed = min(speed, math.sqrt(.45 * max(0., goal_distance - GOAL_DISTANCE / 2)))
+            speed = min(speed, math.sqrt(.45 * max(0., control_distance - GOAL_DISTANCE / 2)))
         if abs(curvature) > 1e-6:
             speed = min(speed, MOVING_YAW_LIMIT / abs(curvature),
                         math.sqrt(LATERAL_ACCEL_LIMIT / abs(curvature)))

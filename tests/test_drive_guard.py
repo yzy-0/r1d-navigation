@@ -75,6 +75,14 @@ class DriveGuardTurnTest(unittest.TestCase):
                 )
                 self.assertIsNotNone(problem)
 
+    def test_empty_local_grid_does_not_prove_a_static_rotation_hit_is_clear(self):
+        requested = Twist()
+        requested.angular.z = .24
+        problem = self.guard.navigation_clearance_problem(
+            single_cell(.16, .31, 0), single_cell(.16, .31), (0., 0.), 0.,
+            requested, Twist(), .5)
+        self.assertEqual(problem[1]['grid'], 'static')
+
     def test_field_curved_turn_ignores_local_side_cell_outside_chassis(self):
         # Captured from r1d-g1-drive.6EXfPK: the old circular 0.3125 m
         # envelope hit this local cell although the R1-D chassis centreline

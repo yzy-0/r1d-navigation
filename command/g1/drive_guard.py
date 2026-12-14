@@ -205,6 +205,7 @@ class DriveGuard:
         self.samples = {}
         self.inspection = inspection
         self.inspection_direct_mode = False
+        self.return_target = None
         self.goal = None
         self.cutoff = 0
         self.blocked_goal = 0
@@ -1108,7 +1109,13 @@ class DriveGuard:
         goal_xy = (target.x, target.y)
         goal_distance = math.dist(position, goal_xy)
         final_yaw = yaw_of(goal.pose.orientation)
-        if endpoint:
+        home = self.return_target[0] if self.return_target is not None else None
+        if endpoint and home is not None:
+            # Endpoint-only authorization never permits translation.
+            motion = self.tracker.command((stamp, key, planner_boot), trajectory, None, position,
+                                          yaw, final_yaw, math.dist(position, home), True,
+                                          pose_stamp, home=home)
+        elif endpoint:
             if goal_distance > .25:
                 self.nav_wait_reason = 'WAIT_ENDPOINT_POSE'
                 return Twist()
@@ -1127,13 +1134,15 @@ class DriveGuard:
             terminal = (not execution.get('temporary_goal_active')
                         and math.dist(path.samples[-1], goal_xy) <= .15)
             motion = self.tracker.command((stamp, key, planner_boot), trajectory, path, position,
-                                          yaw, final_yaw, goal_distance, terminal, pose_stamp)
+                                          yaw, final_yaw, math.dist(position, home) if home is not None
+                                          else goal_distance, terminal, pose_stamp, home=home)
         feedback_message = sensors['feedback']
         feedback = feedback_message.twist
         self.tracker_context = {
             'goal_stamp_ns': stamp, 'traj_id': trajectory, 'controller_mode': controller.get('mode'),
             'pose_stamp_ns': pose_stamp.to_nsec(), 'pose_xy_m': position, 'pose_yaw_rad': yaw,
             'goal_xy_m': goal_xy, 'goal_distance_m': goal_distance,
+            'return_xy_m': home,
             'final_heading_rad': final_yaw, 'requested_vx_mps': motion[0] if motion else None,
             'requested_wz_rad_s': motion[1] if motion else None,
             'feedback_stamp_ns': feedback_message.header.stamp.to_nsec(),
@@ -1243,7 +1252,7 @@ class DriveGuard:
             self.moving_goal = stamp
             state = 'G1_DRIVING' if command.linear.x else 'G1_TURN_TO_TRACK'
             self.report(f'{state} goal=({target.x:.2f},{target.y:.2f})')
-        elif ((goal_distance <= GOAL_DISTANCE or
+        elif (home is None and (goal_distance <= GOAL_DISTANCE or
                (not endpoint and self.tracker.goal_alignment and goal_distance <= GOAL_ALIGNMENT_EXIT_DISTANCE))
               and abs(angle_delta(final_yaw, yaw)) <= GOAL_HEADING
               and self.stationary(sensors['feedback'])):

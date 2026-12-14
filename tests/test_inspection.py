@@ -194,6 +194,9 @@ class OfflineTwist:
 
 
 class OfflineStamp(float):
+    def to_nsec(self):
+        return round(float(self) * 1e9)
+
     def to_sec(self):
         return float(self)
 
@@ -248,6 +251,60 @@ class InspectionMissionTest(unittest.TestCase):
         self.now += .05
         if self.now > 250.:
             self.fail(f'inspection stuck in {self.mission.phase} at {self.position}')
+
+    def test_return_wait_is_bounded_despite_new_trajectories_and_manual_pause(self):
+        goal = SimpleNamespace(header=SimpleNamespace(), pose=SimpleNamespace(
+            position=SimpleNamespace(), orientation=SimpleNamespace()))
+        self.mission.goal_output = Mock(get_num_connections=lambda: 1)
+        self.mission.ramp = Mock(step=lambda command, *_: command)
+        self.guard.accept_goal = lambda msg: setattr(self.guard, 'goal', msg)
+        self.guard.blocked_goal = self.guard.moving_goal = 0
+        self.guard.tracker = SimpleNamespace(diagnostic_values={})
+        self.guard.nav_controller = self.guard.tracker_context = None
+        self.guard.log_published_command = self.guard.log_tracker_diagnostic = Mock()
+        published = []
+        self.mission.goal_output.publish.side_effect = lambda _: published.append(self.now)
+
+        def wait():
+            self.guard.teleop_state = 'MANUAL' if 12. <= self.now < 25. else 'AUTO'
+            traj = int(self.now * 10)
+            self.guard.nav_execution = dict(goal_source_stamp_ns=goal.header.stamp.to_nsec(),
+                                            traj_id=traj, motion_clear=False, termination_reason='NONE')
+            self.guard.nav_wait_reason = ('WAIT_EXECUTION_STATE', 'WAIT_BLOCKED',
+                                          'WAIT_PLANNER_STATE')[traj % 3]
+            return OfflineTwist()
+
+        self.guard.command = wait
+        with patch.object(self.module, 'PoseStamped', return_value=goal), patch('builtins.print'):
+            with self.assertRaisesRegex(RuntimeError, 'return.*exhausted'):
+                self.mission.navigate((0., 0.), 0.)
+        self.assertEqual(len(published), 3)
+        self.assertGreater(published[1], 29.)
+        self.assertLess(self.now, 50.)
+        self.assertTrue(all(v == w == 0. for _, v, w in self.output))
+
+    def test_preturn_planning_keeps_measured_home_and_checks_static_map(self):
+        self.position = np.array((-.18, 0.))
+        self.yaw = 0.
+        goal = SimpleNamespace(header=SimpleNamespace(), pose=SimpleNamespace(
+            position=SimpleNamespace(), orientation=SimpleNamespace()))
+        self.mission.goal_output = Mock(get_num_connections=lambda: 1)
+        self.guard.accept_goal = Mock()
+        self.guard.samples = {'map': (self.now, object())}
+        self.mission.follow_navigation = Mock(return_value=True)
+        home = ((0., 0.), math.pi)
+        for clear in (True, False):
+            with patch.object(self.module, 'PoseStamped', return_value=goal), \
+                    patch.object(self.module, 'static_clear', return_value=clear):
+                self.mission.return_home(home)
+            self.assertAlmostEqual(goal.pose.position.x, .606 if clear else 0., delta=.01)
+            self.assertEqual(self.mission.follow_navigation.call_args.args[:2], home)
+            self.assertIsNone(self.guard.return_target)
+
+    def test_home_acceptance_rechecks_real_position_after_stop(self):
+        self.mission.settle = Mock(return_value=(None, (.29, 0.), 0.))
+        self.assertFalse(self.mission.finish_navigation((None, (.20, 0.), 0.), (0., 0.), 0., None))
+        self.assertFalse(self.mission.finish_navigation((None, (0., .27), .11), (0., 0.), 0., None))
 
     def panel(self, start, end):
         fraction = np.linspace(.001, .999, max(60, int(math.dist(start, end) * 95)))

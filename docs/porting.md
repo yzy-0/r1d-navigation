@@ -147,7 +147,7 @@ bash ~/ros_pkg_r1d/command/g1/6drive.sh --check --inspect "$route"
 
 `return_pose` 省略或设为 `null` 时，使用巡检启动时停稳并通过定位检查的 `map` 位姿。固定返航点使用 `[地图 X 米, 地图 Y 米, 朝向角度]`。例如 `"return_pose": [0.0, 0.0, -18.0]`，坐标和朝向应替换成当前地图的实测值。
 
-扫描联动使用 `~/zs_r1d/nav_scan/config/task.json` 的 `route_file`，默认是 `~/zs_r1d/ros_pkg_r1d/command/g1/inspection-corners.json`。在 NoMachine 保持该工作区的 1–5 号运行，然后使用联动入口。
+现场扫描联动从 `~/zs_r1d/nav_scan/config/task.json` 读取 `route_file`，由 `config.py` 的 `NAV_ROOT` 解析。2026-12-14 核对的实机使用 `~/ros_pkg_r1d/command/g1/inspection-corners.json` 和同目录下的导航代码。保持这套工作区的 1–5 号运行，再使用联动入口。
 
 ```bash
 cd ~/zs_r1d/nav_scan
@@ -158,6 +158,10 @@ bash start.sh --run
 联动扫描在 2、3、4 号角按现有提前距离暂停，转向后恢复。日志 `G1_INSPECT_EDGE_DONE from=4 to=1` 表示最后一面已走完，`NAV_SCAN_STOWED` 表示扫描机构确认收起，随后切换到普通底盘桥返航。`G1_INSPECT_RETURN_DONE` 记录到达误差，`STOP_CONFIRMED` 确认停稳。
 
 扫描器确认收起后，返航循环不再轮询扫描会话，避免扫描子进程结束或状态过期连带中止返航。返航阶段如果底盘桥进程意外退出，联动任务会保留当前返航目标并尝试重启底盘桥，最多重试两次。`NAV_SCAN_RETURN_BRIDGE_RESTART` 会记录退出码、最后位姿、目标和剩余距离，`NAV_SCAN_RETURN_BRIDGE_RESTORED` 表示 ROS 指令连接恢复。若桥保持运行但 ROS 指令连接连续两秒未恢复，或桥连续退出超过重试次数，任务会明确报错并停止，不会误报返航成功。规划器的无路线错误仍会重发返航目标，需结合 `G1_INSPECT_RETURN_DIAG` 与 planner 日志区分地图不可达和桥进程故障。
+
+返航采用本次实机记录的起点或指定的固定点。静态地图提供坐标参考、规划和占用约束。局部点云近场有过滤盲区，不能用空白栅格证明没有障碍。末段按现场原地旋转日志拟合的位姿偏移 `(0.303, -0.024) m` 预测转完后的落点。必要时由 G1 规划到临时转向点，日志记录 `G1_INSPECT_RETURN_PRETURN`。此修正仅用于返航控制，不修改雷达外参、机械轮轴或全局定位输出。更换定位配置后需复测。最终停稳后按实时位姿验收，原始位置误差不超过 0.25 m，航向误差不超过 0.12 rad。
+
+自动返航连续静止且零输出 5 秒，或 25 秒内距离和末段朝向均无有效改善，会记录 `G1_INSPECT_RETURN_TIMEOUT` 并停车重试。规划轨迹编号变化不重置计时。首次下发加任务层重试共最多 3 轮。人工接管暂停计时，回中后等待恢复自主控制超时会退出。定位反馈连续异常约 8 秒或停车无法确认时也会报错。扫描结束与返航到达分开记录，以 `G1_INSPECT_RETURN_DONE` 和 `STOP_CONFIRMED` 核对整次任务。
 
 ### 摇杆接管和续走
 

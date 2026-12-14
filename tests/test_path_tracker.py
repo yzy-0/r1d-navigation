@@ -1,4 +1,5 @@
 from pathlib import Path
+import math
 import sys
 from types import SimpleNamespace
 import unittest
@@ -20,6 +21,31 @@ class PathTrackerTest(unittest.TestCase):
     def command(self, distance, stamp, trajectory=401, goal=1, yaw=0., final_yaw=1.):
         return self.tracker.command(goal, trajectory, self.path, (0., 0.), yaw, final_yaw,
                                     distance, True, PoseStamp(stamp))
+
+    def test_return_turn_uses_final_projection_even_across_replans(self):
+        self.path.lookahead = lambda *_: (3.8, (0., 0.))
+        for i, yaw in enumerate((2.53, 2., 1.5, 1., .5, .09)):
+            x = .303 * math.cos(yaw) + .024 * math.sin(yaw) - .303
+            y = .303 * math.sin(yaw) - .024 * math.cos(yaw) + .024
+            vx, wz = self.tracker.command(1, i, self.path, (x, y), yaw, 0.,
+                                          math.hypot(x, y), True, PoseStamp(i+1),
+                                          home=(0., 0.))
+            self.assertEqual(vx, 0.)
+            self.assertEqual(wz < 0., yaw > .12)
+            self.assertTrue(self.tracker.goal_alignment)
+
+    def test_raw_near_home_is_not_enough_to_turn_if_projected_position_is_far(self):
+        self.path.lookahead = lambda *_: (3.8, (0., 0.))
+        vx, _ = self.tracker.command(1, 2, self.path, (-.18, 0.), 0., math.pi,
+                                     .18, True, PoseStamp(1.),
+                                     home=(0., 0.))
+        self.assertGreater(vx, 0.)
+        self.assertFalse(self.tracker.goal_alignment)
+
+    def test_endpoint_only_cannot_translate_or_turn_away_from_home(self):
+        self.assertEqual(self.tracker.command(1, 1, None, (-.18, 0.), 0., math.pi,
+                                              .18, True, PoseStamp(1.), home=(0., 0.)), (0., 0.))
+        self.assertEqual(self.tracker.diagnostic_state, 'WAIT_RETURN_POSITION')
 
     def test_distance_jitter_does_not_reverse_final_turn_after_a_replan(self):
         self.assertGreater(self.command(.11, 1.)[1], 0.)
