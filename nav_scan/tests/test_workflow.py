@@ -64,11 +64,12 @@ class FakeSession:
     command="navigate"
     started=False
     complete=False
-    cfg={}
+    cfg={"turn_pause_distance_m":0.60}
     run=None
     def abort(self):self.command="abort"
     def wait_ready(self,hold):events.extend(["prepare","ready","start"])
-    def pause_for_turn(self,hold):events.append("pause")
+    def request_turn_pause(self):events.append("pause")
+    def pause_for_turn(self,hold):events.append("confirmed")
     def resume_after_turn(self,hold):events.append("resume")
     def finish(self,hold):
         events.extend(["finish_cycle","stowed"])
@@ -83,9 +84,9 @@ class WorkflowTest(unittest.TestCase):
         nav=NavigationScanMission(None,None,None,None,FakeSession(),"/return-bridge")
         nav.run([BOX], HOME)
         self.assertEqual(events,["approach","find1","align1","stopped",
-            "prepare","ready","start","edge1","pause","remaining_edge1","turn","resume","next_face",
-            "edge2","pause","remaining_edge2","turn","resume","next_face",
-            "edge3","pause","remaining_edge3","turn","resume","next_face",
+            "prepare","ready","start","edge1","pause","remaining_edge1","confirmed","turn","resume","next_face",
+            "edge2","pause","remaining_edge2","confirmed","turn","resume","next_face",
+            "edge3","pause","remaining_edge3","confirmed","turn","resume","next_face",
             "edge4","stopped","finish_cycle","stowed","stop_scan_bridge","attach_return_bridge",
             ("return_home", HOME)])
         self.assertEqual(events.count("prepare"),1)
@@ -178,12 +179,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(nav.return_bridge_restarts, 1)
         self.assertIn(("return_home", HOME), events)
 
-    def test_half_meter_threshold_and_single_pause_per_corner(self):
+    def test_sixty_cm_threshold_and_single_pause_per_corner(self):
         nav=NavigationScanMission(None,None,None,None,FakeSession(),"/return-bridge")
-        for distance in (float("inf"),float("nan"),0.80,0.501):
+        for distance in (float("inf"),float("nan"),0.80,0.601):
             self.assertFalse(nav.on_turn_approach(2,distance))
         self.assertNotIn("pause",events)
-        self.assertTrue(nav.on_turn_approach(2,0.50))
+        self.assertTrue(nav.on_turn_approach(2,0.60))
         for distance in (0.49,0.70,0.20,0.0):
             self.assertFalse(nav.on_turn_approach(2,distance))
         nav.turn_to_next_face(2, 0.)
@@ -200,7 +201,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(events.count("pause"),2)
     def test_pause_failure_prevents_remaining_travel_and_turn(self):
         scanner=FakeSession()
-        scanner.pause_for_turn=Mock(side_effect=RuntimeError("scanner did not pause"))
+        scanner.request_turn_pause=Mock(side_effect=RuntimeError("scanner did not pause"))
         nav=NavigationScanMission(None,None,None,None,scanner,"/return-bridge")
         with self.assertRaisesRegex(RuntimeError,"scanner did not pause"):
             nav.run([BOX], HOME)

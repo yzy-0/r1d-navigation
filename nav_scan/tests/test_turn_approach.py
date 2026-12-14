@@ -39,7 +39,7 @@ class Command:
 class TurnApproachTest(unittest.TestCase):
     def run_edge(self,index=0,confirmed_after=1,integrated=True):
         scanner=FakeSession()
-        scanner.cfg={"turn_pause_distance_m":0.5}
+        scanner.cfg={"turn_pause_distance_m":0.6}
         nav=NavigationScanMission(None,None,None,None,scanner,"/return-bridge")
         nav.guard.edge_surface=Face()
         nav.pose_epoch=0
@@ -48,7 +48,7 @@ class TurnApproachTest(unittest.TestCase):
             target_gap_m=0.25,gap_band=(0.18,0.34),scan_grace_s=0.5,
             gap_min_m=0.18,gap_max_m=0.34)
         trace=[]
-        remaining=iter([0.70,0.51,0.50,0.48,0.25,0.02])
+        remaining=iter([0.70,0.61,0.60,0.48,0.25,0.02])
         count=[0]
         position=[(0.0,0.0)]
         current=[0.0]
@@ -62,10 +62,10 @@ class TurnApproachTest(unittest.TestCase):
             feedback=SimpleNamespace(twist=SimpleNamespace(linear=SimpleNamespace(x=0.1)))
             return {"feedback":feedback},(100.0,position[0],0.0)
 
-        def pause(hold):
+        def pause():
             trace.append(("pause",current[0]))
 
-        scanner.pause_for_turn=pause
+        scanner.request_turn_pause=pause
         nav.read=read
         nav.scan=lambda:(100.0,(0.0,0.0),[])
         nav.observe_surface=lambda *args:Face()
@@ -100,21 +100,34 @@ class TurnApproachTest(unittest.TestCase):
             namespace["edge"](nav,SimpleNamespace(name="test", corners=(1, 2, 3, 4)),index,np.array([0.0,0.0]),0.0)
         return trace
 
-    def test_pause_at_half_meter_then_refresh_and_finish_remaining_travel(self):
+    def test_pause_at_sixty_cm_without_stopping_and_finish_remaining_travel(self):
         trace=self.run_edge()
-        self.assertEqual([r for event,r in trace if event=="pause"],[0.5])
-        paused=trace.index(("pause",0.5))
-        self.assertEqual(trace[paused+1],("read",0.48))
-        self.assertIn(("drive",0.48),trace[paused+1:])
+        self.assertEqual([r for event,r in trace if event=="pause"],[0.6])
+        paused=trace.index(("pause",0.6))
+        # Refresh perception after requesting the scanner pause, then continue
+        # from the newly measured remaining distance.
+        resumed_drives=[entry for entry in trace[paused+1:] if entry[0]=="drive"]
+        self.assertEqual(resumed_drives[0],("drive",0.48))
         self.assertIn(("drive",0.25),trace[paused+1:])
+
+    def test_cap_cannot_rebound_after_perception_slowdown(self):
+        nav=NavigationScanMission(None,None,None,None,FakeSession(),"/return-bridge")
+        nav.settings=SimpleNamespace(cruise_mps=.25)
+        nav.on_turn_approach(2,.6)
+        values=[nav.limit_turn_speed(v,d) for v,d in
+                [(.25,.6),(.25,.45),(.08,.4),(.25,.31),(.25,.1),(.0,.06)]]
+        self.assertEqual(values,sorted(values,reverse=True))
+        self.assertLess(values[1],.25)
+        self.assertEqual(values[3],.08)
+        self.assertEqual(values[-1],0.)
 
     def test_provisional_edge_target_does_not_trigger_early_pause(self):
         trace=self.run_edge(confirmed_after=3)
-        self.assertEqual([r for event,r in trace if event=="pause"],[0.5])
+        self.assertEqual([r for event,r in trace if event=="pause"],[0.6])
 
     def test_pause_before_corner_four(self):
         trace=self.run_edge(index=2)
-        self.assertEqual([r for event,r in trace if event=="pause"],[0.5])
+        self.assertEqual([r for event,r in trace if event=="pause"],[0.6])
 
     def test_final_waypoint_does_not_pause_for_a_turn(self):
         trace=self.run_edge(index=3)
@@ -123,7 +136,7 @@ class TurnApproachTest(unittest.TestCase):
     def test_navigation_without_scanner_hook_keeps_driving(self):
         trace=self.run_edge(integrated=False)
         self.assertFalse(any(event=="pause" for event,_ in trace))
-        self.assertIn(("drive",0.5),trace)
+        self.assertIn(("drive",0.6),trace)
 
 
 if __name__=="__main__":

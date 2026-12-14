@@ -12,7 +12,8 @@ class NavigationScanMission(InspectionMission):
         super().__init__(guard, bridge, ramp, settings)
         self.scan_session = session
         self.return_bridge_path = return_bridge_path
-        self.turn_pause_distance_m = float(session.cfg.get('turn_pause_distance_m', .50))
+        self.corner_ramp = None
+        self.turn_pause_distance_m = float(session.cfg.get('turn_pause_distance_m', .60))
         self.scan_paused_corner = None
         self.return_bridge_restarts = 0
         self.return_bridge_restart_limit = 2
@@ -61,9 +62,8 @@ class NavigationScanMission(InspectionMission):
         if goal is not None:
             target = (goal.pose.position.x, goal.pose.position.y)
         try:
-            _, position, _ = self.guard.local_state(self.guard.perception(),
-                                                     max_feedback_speed=float('inf'),
-                                                     max_feedback_yaw=float('inf'))
+            _, position, _ = self.guard.local_state(
+                self.guard.perception(), max_feedback_speed=float('inf'), max_feedback_yaw=float('inf'))
             pose = f'({position[0]:.3f},{position[1]:.3f})'
             if target is not None:
                 remaining = f'{math.dist(position, target):.3f}'
@@ -83,8 +83,7 @@ class NavigationScanMission(InspectionMission):
                 raise RuntimeError('Inspection cancelled while restoring return bridge')
             if self.bridge.poll() is not None:
                 raise RuntimeError(
-                    f'Restarted return chassis bridge exited, '
-                    f'exit_code={self.bridge.returncode}'
+                    f'Restarted return chassis bridge exited, exit_code={self.bridge.returncode}'
                 )
             if self.guard.output.get_num_connections():
                 self.return_bridge_disconnected_since = None
@@ -101,7 +100,8 @@ class NavigationScanMission(InspectionMission):
     def pause_scan_for_corner(self, corner_number):
         if self.scan_paused_corner == corner_number:
             return False
-        self.scan_session.pause_for_turn(self.hold_base)
+        self.scan_session.request_turn_pause()
+        self.approach_cap = math.inf
         self.scan_paused_corner = corner_number
         return True
 
@@ -113,15 +113,48 @@ class NavigationScanMission(InspectionMission):
               f'threshold_m={self.turn_pause_distance_m:.3f}', flush=True)
         return self.pause_scan_for_corner(corner_number)
 
+    def limit_turn_speed(self, speed, remaining):
+        # Smoothly reduce the ceiling. A lower perception limit always wins.
+        if self.scan_paused_corner is None:
+            return speed
+        u = min(1., max(0., remaining / max(self.turn_pause_distance_m, .001)))
+        ceiling = .045 + (self.settings.cruise_mps - .045) * u*u*(3.-2.*u)
+        if speed > 0.:
+            self.approach_cap = min(self.approach_cap, ceiling, max(.045, speed))
+            return min(speed, self.approach_cap)
+        return speed
+
     def on_box_ready(self):
         self.settle()
         self.scan_session.wait_ready(self.hold_base)
 
+    def send_checked(self, command, sensors, pose, **kwargs):
+        # Ramp only the start of a corner rotation or the next forward move.
+        # Never delay a stop or increase the planner's requested speed.
+        if self.corner_ramp:
+            axis, start = self.corner_ramp
+            value = command.angular.z if axis == "yaw" else command.linear.x
+            if value:
+                now = time.monotonic()
+                if start is None:
+                    start = now
+                u = min(1., (now-start)/.6)
+                scale = u*u*(3.-2.*u)
+                command.angular.z *= scale
+                command.linear.x *= scale
+                self.corner_ramp = (axis, start) if u < 1. else None
+            else:
+                self.corner_ramp = (axis, None)
+        return super().send_checked(command, sensors, pose, **kwargs)
+
     def turn_to_next_face(self, corner_number, yaw):
         self.pause_scan_for_corner(corner_number)
+        self.scan_session.pause_for_turn(self.hold_base)
         print(f'NAV_SCAN_TURN corner={corner_number} scan=paused', flush=True)
+        self.corner_ramp = ("yaw", None)
         super().turn_to_next_face(corner_number, yaw)
         self.scan_session.resume_after_turn(self.hold_base)
+        self.corner_ramp = ("forward", None)
         self.scan_paused_corner = None
 
     def on_box_finished(self, box):
