@@ -27,6 +27,7 @@ class BaseMission:
             output=types.SimpleNamespace(get_num_connections=lambda: 1))
         self.bridge=bridge
         self.ramp=types.SimpleNamespace(reset=lambda: None)
+    def check_session(self):pass
     def turn_to_next_face(self, corner, yaw):
         self.rotate(yaw)
     def return_home(self, pose):
@@ -109,6 +110,59 @@ class WorkflowTest(unittest.TestCase):
             nav.run([BOX], HOME)
         self.assertTrue(scanner.complete)
         nav.guard.attach.assert_not_called()
+
+    def test_return_leg_restarts_exited_bridge_and_keeps_return_active(self):
+        scanner = FakeSession()
+        scanner.complete = True
+        scanner.run = "/tmp/test-return"
+        scanner.tick = Mock()
+        nav = NavigationScanMission(None, types.SimpleNamespace(poll=lambda: 17), None,
+                                    None, scanner, "/return-bridge")
+        nav.phase = "return_home"
+        nav.guard.nav_execution = {"goal_source_stamp_ns": "1234"}
+        nav.guard.local_state = Mock(side_effect=RuntimeError("no pose fixture"))
+        nav.guard.perception = Mock()
+        replacement = types.SimpleNamespace(poll=lambda: None)
+        nav.guard.attach.side_effect = None
+        nav.guard.attach.return_value = replacement
+
+        nav.check_session()
+
+        self.assertIs(nav.bridge, replacement)
+        nav.guard.attach.assert_called_once_with(
+            "/return-bridge", "/tmp/test-return", False,
+            log_name="return-bridge-restart-1.log")
+        self.assertEqual(nav.return_bridge_restarts, 1)
+        self.assertIsNone(nav.return_bridge_disconnected_since)
+
+    def test_return_leg_stops_after_bounded_bridge_restarts(self):
+        scanner = FakeSession()
+        scanner.complete = True
+        nav = NavigationScanMission(None, types.SimpleNamespace(poll=lambda: 9), None,
+                                    None, scanner, "/return-bridge")
+        nav.phase = "return_home"
+        nav.return_bridge_restarts = nav.return_bridge_restart_limit
+        with self.assertRaisesRegex(RuntimeError, "exited repeatedly.*last_exit_code=9"):
+            nav.check_session()
+        nav.guard.attach.assert_not_called()
+
+    def test_return_bridge_startup_exit_is_recovered_before_sending_home_goal(self):
+        scanner = FakeSession()
+        scanner.complete = True
+        scanner.run = "/tmp/test-return"
+        nav = NavigationScanMission(None, types.SimpleNamespace(poll=lambda: None), None,
+                                    None, scanner, "/return-bridge")
+        exited = types.SimpleNamespace(poll=lambda: 23)
+        replacement = types.SimpleNamespace(poll=lambda: None)
+        bridges = iter((exited, replacement))
+        nav.guard.attach.side_effect = lambda *args, **kwargs: next(bridges)
+        nav.guard.output.get_num_connections = Mock(side_effect=(0, 1))
+
+        nav.return_home(HOME)
+
+        self.assertIs(nav.bridge, replacement)
+        self.assertEqual(nav.return_bridge_restarts, 1)
+        self.assertIn(("return_home", HOME), events)
 
     def test_half_meter_threshold_and_single_pause_per_corner(self):
         nav=NavigationScanMission(None,None,None,None,FakeSession(),"/return-bridge")

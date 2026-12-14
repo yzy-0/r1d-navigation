@@ -14,9 +14,30 @@ class NavigationScanMission(InspectionMission):
         self.return_bridge_path = return_bridge_path
         self.turn_pause_distance_m = float(session.cfg.get('turn_pause_distance_m', .50))
         self.scan_paused_corner = None
+        self.return_bridge_restarts = 0
+        self.return_bridge_restart_limit = 2
+        self.return_bridge_disconnected_since = None
 
     def check_session(self):
-        super().check_session()
+        returning = self.phase == 'return_home' and self.scan_session.complete
+        if returning:
+            if self.guard.cutoff:
+                raise RuntimeError('Inspection cancelled before return completed')
+            exit_code = self.bridge.poll() if self.bridge is not None else 0
+            connected = bool(self.guard.output.get_num_connections())
+            if exit_code is not None:
+                self._restart_return_bridge(exit_code)
+            elif not connected:
+                now = time.monotonic()
+                if self.return_bridge_disconnected_since is None:
+                    self.return_bridge_disconnected_since = now
+                    print('NAV_SCAN_RETURN_BRIDGE_WAIT reason=no_command_subscriber', flush=True)
+                elif now - self.return_bridge_disconnected_since >= 2.0:
+                    raise RuntimeError('Return chassis bridge is alive but command connection stayed down')
+            else:
+                self.return_bridge_disconnected_since = None
+        else:
+            super().check_session()
         if (self.scan_session.started and not self.scan_session.complete
                 and getattr(self.guard, 'teleop_state', 'AUTO') != 'AUTO'):
             raise RuntimeError('Remote takeover interrupted integrated task')
@@ -24,6 +45,53 @@ class NavigationScanMission(InspectionMission):
             self.scan_session.tick_control()
         else:
             self.scan_session.tick()
+
+    def _restart_return_bridge(self, exit_code):
+        if self.return_bridge_restarts >= self.return_bridge_restart_limit:
+            raise RuntimeError(
+                f'Return chassis bridge exited repeatedly, last_exit_code={exit_code}, '
+                f'restarts={self.return_bridge_restarts}'
+            )
+        self.return_bridge_restarts += 1
+        execution = getattr(self.guard, 'nav_execution', None) or {}
+        goal = getattr(self.guard, 'goal', None)
+        target = None
+        remaining = 'unknown'
+        if goal is not None:
+            target = (goal.pose.position.x, goal.pose.position.y)
+        try:
+            _, position, _ = self.guard.local_state(self.guard.perception(),
+                                                     max_feedback_speed=float('inf'),
+                                                     max_feedback_yaw=float('inf'))
+            pose = f'({position[0]:.3f},{position[1]:.3f})'
+            if target is not None:
+                remaining = f'{math.dist(position, target):.3f}'
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            pose = 'unavailable'
+        print(f'NAV_SCAN_RETURN_BRIDGE_RESTART attempt={self.return_bridge_restarts} '
+              f'exit_code={exit_code} pose_xy={pose} target_xy={target} '
+              f'remaining_m={remaining} '
+              f'goal_stamp={execution.get("goal_source_stamp_ns", "unknown")}', flush=True)
+        self.bridge = self.guard.attach(
+            str(self.return_bridge_path), self.scan_session.run, False,
+            log_name=f'return-bridge-restart-{self.return_bridge_restarts}.log',
+        )
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if self.guard.cutoff:
+                raise RuntimeError('Inspection cancelled while restoring return bridge')
+            if self.bridge.poll() is not None:
+                raise RuntimeError(
+                    f'Restarted return chassis bridge exited, '
+                    f'exit_code={self.bridge.returncode}'
+                )
+            if self.guard.output.get_num_connections():
+                self.return_bridge_disconnected_since = None
+                print(f'NAV_SCAN_RETURN_BRIDGE_RESTORED attempt={self.return_bridge_restarts}',
+                      flush=True)
+                return
+            time.sleep(.04)
+        raise RuntimeError('Return chassis bridge restart did not connect to ROS command topic')
 
     def hold_base(self):
         self.read()
@@ -75,9 +143,12 @@ class NavigationScanMission(InspectionMission):
                                         False, log_name='return-bridge.log')
         deadline = time.monotonic() + 4.
         while not self.guard.output.get_num_connections():
-            if (self.guard.cutoff or self.bridge.poll() is not None
-                    or time.monotonic() >= deadline):
+            if self.guard.cutoff or time.monotonic() >= deadline:
                 raise RuntimeError('Return chassis bridge connection failed')
+            exit_code = self.bridge.poll()
+            if exit_code is not None:
+                self._restart_return_bridge(exit_code)
+                break
             time.sleep(.04)
         print('NAV_SCAN_RETURN_BRIDGE_READY', flush=True)
         super().return_home(return_pose)
