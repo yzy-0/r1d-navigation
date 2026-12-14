@@ -254,6 +254,34 @@ class InspectionMissionTest(unittest.TestCase):
         points = np.asarray(start) + fraction[:, None] * (np.asarray(end) - start)
         return np.c_[points, np.full(len(points), .45)]
 
+    def test_navigation_only_mission_visits_all_boxes_before_returning(self):
+        boxes = [
+            Container('box-a', (0., -1.), ((0., 0.), (2., 0.), (2., 1.), (0., 1.))),
+            Container('box-b', (4., -1.), ((4., 0.), (6., 0.), (6., 1.), (4., 1.))),
+        ]
+        events = []
+        self.mission.navigate = Mock(side_effect=lambda target, yaw, **kwargs:
+                                     events.append(('navigate', kwargs.get('box').name
+                                                    if kwargs.get('box') else 'return')))
+        self.mission.find_start = Mock(return_value=((0., 0.), 0.))
+        self.mission.align_start = Mock(return_value=0.)
+        self.mission.edge = Mock(side_effect=lambda box, edge, corner, yaw:
+                                 (events.append(('edge', box.name, edge + 1)) or ((0., 0.), yaw)))
+        self.mission.on_box_finished = lambda box: events.append(('box_done', box.name))
+        self.mission.return_home = lambda pose: events.append(('return_home', pose))
+        self.mission.turn_to_next_face = Mock()
+        self.mission.approach_box_face = Mock(return_value=0.)
+        home = ((-2., 3.), .25)
+
+        self.mission.run(boxes, home)
+
+        self.assertEqual(events[0], ('navigate', 'box-a'))
+        self.assertEqual(events[5], ('box_done', 'box-a'))
+        self.assertEqual(events[6], ('navigate', 'box-b'))
+        self.assertEqual(events[-2], ('box_done', 'box-b'))
+        self.assertEqual(events[-1], ('return_home', home))
+        self.assertEqual(sum(event[0] == 'edge' for event in events), 8)
+
     def test_approach_continues_between_frames_and_resumes_after_dropout(self):
         points = self.panel((-1.6, 0.), (1.6, 0.))
         first = self.now
