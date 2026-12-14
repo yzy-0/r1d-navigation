@@ -259,6 +259,7 @@ class InspectionMissionTest(unittest.TestCase):
         self.mission.ramp = Mock(step=lambda command, *_: command)
         self.guard.accept_goal = lambda msg: setattr(self.guard, 'goal', msg)
         self.guard.blocked_goal = self.guard.moving_goal = 0
+        self.guard.samples = {'map': (self.now, object())}
         self.guard.tracker = SimpleNamespace(diagnostic_values={})
         self.guard.nav_controller = self.guard.tracker_context = None
         self.guard.log_published_command = self.guard.log_tracker_diagnostic = Mock()
@@ -266,7 +267,8 @@ class InspectionMissionTest(unittest.TestCase):
         self.mission.goal_output.publish.side_effect = lambda _: published.append(self.now)
 
         def wait():
-            self.guard.teleop_state = 'MANUAL' if 12. <= self.now < 25. else 'AUTO'
+            self.guard.teleop_state = ('MANUAL' if 12. <= self.now < 25.
+                                       else 'WAIT_RESUME' if self.now >= 25. else 'AUTO')
             traj = int(self.now * 10)
             self.guard.nav_execution = dict(goal_source_stamp_ns=goal.header.stamp.to_nsec(),
                                             traj_id=traj, motion_clear=False, termination_reason='NONE')
@@ -275,12 +277,14 @@ class InspectionMissionTest(unittest.TestCase):
             return OfflineTwist()
 
         self.guard.command = wait
-        with patch.object(self.module, 'PoseStamped', return_value=goal), patch('builtins.print'):
-            with self.assertRaisesRegex(RuntimeError, 'return.*exhausted'):
+        with patch.object(self.module, 'PoseStamped', return_value=goal), patch('builtins.print'), \
+                patch.object(self.module, 'static_clear', return_value=True), \
+                patch.object(self.module, 'RETURN_RESUME_TIMEOUT_S', 1.):
+            with self.assertRaisesRegex(RuntimeError, 'attempts exhausted'):
                 self.mission.navigate((0., 0.), 0.)
         self.assertEqual(len(published), 3)
-        self.assertGreater(published[1], 29.)
-        self.assertLess(self.now, 50.)
+        self.assertGreater(published[1], 25.)
+        self.assertLess(self.now, 40.)
         self.assertTrue(all(v == w == 0. for _, v, w in self.output))
 
     def test_preturn_planning_keeps_measured_home_and_checks_static_map(self):
@@ -305,6 +309,22 @@ class InspectionMissionTest(unittest.TestCase):
         self.mission.settle = Mock(return_value=(None, (.29, 0.), 0.))
         self.assertFalse(self.mission.finish_navigation((None, (.20, 0.), 0.), (0., 0.), 0., None))
         self.assertFalse(self.mission.finish_navigation((None, (0., .27), .11), (0., 0.), 0., None))
+
+    def test_return_preflight_logs_static_map_at_home_and_live_pose(self):
+        self.mission.goal_output = Mock(get_num_connections=lambda: 1)
+        self.guard.samples = {'map': (self.now, object())}
+        self.guard.accept_goal = Mock()
+        self.mission.follow_navigation = Mock(return_value=True)
+        with patch.object(self.module, 'PoseStamped', return_value=SimpleNamespace(
+                header=SimpleNamespace(), pose=SimpleNamespace(
+                    position=SimpleNamespace(), orientation=SimpleNamespace()))), \
+                patch.object(self.module, 'static_clear', side_effect=[True, False]), \
+                patch('builtins.print') as output:
+            self.mission.navigate((0., 0.), 0.)
+        record = next(c.args[0] for c in output.call_args_list
+                      if 'G1_INSPECT_RETURN_PREFLIGHT' in c.args[0])
+        self.assertIn('start_static_clear=True', record)
+        self.assertIn('current_static_clear=False', record)
 
     def panel(self, start, end):
         fraction = np.linspace(.001, .999, max(60, int(math.dist(start, end) * 95)))

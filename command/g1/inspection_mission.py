@@ -26,6 +26,7 @@ APPROACH_LOCAL_END_GRACE_S = 1.25
 RETURN_MAX_ATTEMPTS = 3
 RETURN_NO_PROGRESS_S = 25.
 RETURN_INPUT_TIMEOUT_S = 8.
+RETURN_RESUME_TIMEOUT_S = 8.
 MIN_CORNER_FINISH_DISTANCE_M = .30
 CORNER_FINISH_SPEED_MPS = .08
 
@@ -289,6 +290,13 @@ class InspectionMission:
         while True:
             attempt += 1
             _, (_, xy, yaw) = self.read()
+            static = self.guard.samples['map'][1]
+            start_clear = static_clear(static, *target_xy)
+            pose_clear = static_clear(static, *xy)
+            if box is None:
+                print(f'{event}_PREFLIGHT attempt={attempt} start_xy={target_xy} '
+                      f'current_xy={xy} start_static_clear={start_clear} '
+                      f'current_static_clear={pose_clear}', flush=True)
             if box is None:
                 plan_xy = target_xy
                 delta = return_vector(xy, yaw, target_xy, target_yaw)
@@ -409,8 +417,17 @@ class InspectionMission:
                     resume_since = None
                 elif resume_since is None:
                     resume_since = time.monotonic()
-                elif time.monotonic() - resume_since >= RETURN_NO_PROGRESS_S:
-                    raise RuntimeError(f'return bridge did not resume autonomous control: {teleop}')
+                elif time.monotonic() - resume_since >= RETURN_RESUME_TIMEOUT_S:
+                    execution = self.guard.nav_execution or {}
+                    print(f'{event}_RESUME_RETRY state={teleop} '
+                          f'planner_reason={self.guard.nav_wait_reason} '
+                          f'planner_fsm={execution.get("fsm_state")} '
+                          f'route_occupied={execution.get("route_occupied")} '
+                          f'current_xy={position} target_xy={target_xy} '
+                          f'static_clear={static_clear(self.guard.samples["map"][1], *position)} '
+                          f'action=resend_goal', flush=True)
+                    self.send(Twist())
+                    return False
                 sent_at = progress_at = time.monotonic()
                 waiting_since = local_end_since = stalled_since = None
                 best_distance = best_heading = math.inf
