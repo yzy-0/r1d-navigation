@@ -234,6 +234,12 @@ class InspectionMissionTest(unittest.TestCase):
         patch.object(self.module, 'time',
                      SimpleNamespace(monotonic=lambda: self.now, sleep=lambda _: None)).start()
 
+    def test_only_current_live_start_may_overlap_static_return_footprint(self):
+        allowed = self.module.live_start_return_overlap_allowed
+        self.assertTrue(allowed(None, (1., 2.), (1.07, 2.)))
+        self.assertFalse(allowed(None, (1., 2.), (1.09, 2.)))
+        self.assertFalse(allowed(((1., 2.), 0.), (1., 2.), (1., 2.)))
+
     def perception(self):
         self.feedback.header.stamp = OfflineStamp(self.now)
         self.grid.header.stamp = OfflineStamp(self.now)

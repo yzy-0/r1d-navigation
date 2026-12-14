@@ -31,6 +31,11 @@ MIN_CORNER_FINISH_DISTANCE_M = .30
 CORNER_FINISH_SPEED_MPS = .08
 
 
+def live_start_return_overlap_allowed(configured_return, return_xy, live_xy, tolerance=.08):
+    """A measured, stationary start pose may overlap stale static footprint cells."""
+    return configured_return is None and math.dist(return_xy, live_xy) <= tolerance
+
+
 def check_route(guard, boxes, configured_return=None):
     grid = guard.samples['map'][1]
     for box in boxes:
@@ -62,7 +67,11 @@ def check_route(guard, boxes, configured_return=None):
             return_pose = configured_return if configured_return is not None else (position, yaw)
             return_xy, return_yaw = return_pose
             if not static_clear(grid, *return_xy):
-                raise ValueError(f'return pose {return_xy} is occupied or outside the map')
+                if live_start_return_overlap_allowed(configured_return, return_xy, position):
+                    print(f'G1_INSPECT_RETURN_STATIC_OVERLAP xy={return_xy} '
+                          f'action=trust_measured_start_keep_route_map_checks=true', flush=True)
+                else:
+                    raise ValueError(f'return pose {return_xy} is occupied or outside the map')
             source = 'route' if configured_return is not None else 'start_pose'
             print(f'G1_INSPECT_RETURN_TARGET source={source} xy={return_xy} '
                   f'yaw_rad={return_yaw:.3f}', flush=True)
