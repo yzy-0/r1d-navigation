@@ -73,12 +73,21 @@ class Container(NamedTuple):
         return heading(self.corners[index], self.corners[(index + 1) % 4])
 
 
-def load_inspection(path):
+def load_inspection_route(path):
     with open(path, encoding='utf-8') as source:
         records = json.load(source)
     settings = InspectionSettings()
+    return_pose = None
     if isinstance(records, dict):
         settings = InspectionSettings(**records.get('settings', {}))
+        configured_pose = records.get('return_pose')
+        if configured_pose is not None:
+            if (not isinstance(configured_pose, list) or len(configured_pose) != 3
+                    or not all(type(value) in (int, float) and math.isfinite(value)
+                               for value in configured_pose)):
+                raise ValueError('return_pose requires [map_x_m, map_y_m, yaw_deg]')
+            x, y, yaw_deg = configured_pose
+            return_pose = (x, y), math.radians(yaw_deg % 360.)
         records = records.get('containers')
     if (not all(type(value) in (int, float) and math.isfinite(value)
                 and value >= 0. and (value > 0. or name == 'corner_advance_m')
@@ -107,7 +116,12 @@ def load_inspection(path):
             if side <= 0. or abs(turn - math.pi / 2.) > .32:
                 raise ValueError(f'{name} requires four corners with the container on the left')
         result.append(box)
-    return result, settings
+    return result, settings, return_pose
+
+
+def load_inspection(path):
+    boxes, settings, _ = load_inspection_route(path)
+    return boxes, settings
 
 
 def load_containers(path):

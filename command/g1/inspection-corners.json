@@ -1,4 +1,5 @@
 {
+  "return_pose": null,
   "settings": {
     "target_gap_m": 0.30,
     "face_target_gap_m": 0.255,

@@ -1,9 +1,10 @@
 import ast
+import json
 import math
 import sys
 import importlib
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import unittest
 from collections import deque
 from pathlib import Path
@@ -17,11 +18,24 @@ from edge_follow import BODY_HALF_WIDTH, Surface
 from inspection import (
     BOX_FACE_GRID_TOLERANCE_M, GAP_RANGE_M, OFFSET_M, box_face_grid_hit, confirmed_corner,
     direction, face_approach_command, face_end, face_intersection, fit_face, heading, left,
-    Container, InspectionSettings, face_stopping_distance, load_containers, load_inspection, outside_turn,
+    Container, InspectionSettings, face_stopping_distance, load_containers, load_inspection,
+    load_inspection_route, outside_turn,
 )
 
 
 class InspectionGeometryTest(unittest.TestCase):
+    def test_return_pose_defaults_to_start_and_accepts_fixed_map_pose(self):
+        fixture = Path(__file__).resolve().parents[1] / 'command/g1/inspection-corners.json'
+        route = json.loads(fixture.read_text(encoding='utf-8'))
+        for configured, expected in ((None, None), ([0., 0., -18.], ((0., 0.), math.radians(342.)))):
+            route['return_pose'] = configured
+            with patch('builtins.open', unittest.mock.mock_open(read_data=json.dumps(route))):
+                self.assertEqual(load_inspection_route(fixture)[2], expected)
+        route['return_pose'] = [0., 0.]
+        with patch('builtins.open', unittest.mock.mock_open(read_data=json.dumps(route))):
+            with self.assertRaisesRegex(ValueError, 'return_pose'):
+                load_inspection_route(fixture)
+
     def test_navigation_status_fields_exist_before_first_command_call(self):
         root = Path(__file__).resolve().parents[1] / 'command' / 'g1'
         tree = ast.parse((root / 'drive_guard.py').read_text(encoding='utf-8'))
@@ -367,7 +381,7 @@ class InspectionMissionTest(unittest.TestCase):
             self.assertTrue(all(vx == 0. for vx in speeds))
         self.assertAlmostEqual(self.position[0], target, delta=.035)
 
-    def test_three_edges_use_actual_corners_when_map_lengths_are_wrong(self):
+    def test_four_edges_use_actual_corners_when_map_lengths_are_wrong(self):
         # Generate returns from visible panels and a background beyond them.
         # There is no ROS, DDS, vehicle dynamics, or physical safety validation.
         for length in (6., 13.):
@@ -410,6 +424,10 @@ class InspectionMissionTest(unittest.TestCase):
             self.mission.scan = scan
             box = Container('box', (.03, -.95), ((0., 0.), (9.5, 0.), (9.5, 3.), (0., 3.)))
             self.mission.approach = lambda _: None
-            self.mission.run([box])
-            self.assertAlmostEqual(self.position[0], 0., delta=.20)
-            self.assertAlmostEqual(self.position[1], width + .30 + BODY_HALF_WIDTH, delta=.20)
+            self.mission.navigate = Mock()
+            home = ((.03, -.95), math.pi / 2.)
+            self.mission.run([box], home)
+            self.assertAlmostEqual(self.position[0], -.30 - BODY_HALF_WIDTH, delta=.20)
+            self.assertAlmostEqual(self.position[1], 0., delta=.20)
+            self.mission.navigate.assert_called_once_with(*home)
+            self.assertFalse(self.guard.inspection_direct_mode)

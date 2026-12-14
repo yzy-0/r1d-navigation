@@ -26,7 +26,7 @@ from costmap_guard import (
     rotation_sweep_obstacle, static_clear, straight_sweep_obstacle, sweep_obstacle,
 )
 from edge_follow import EdgeRun, fit_surface
-from inspection import load_inspection
+from inspection import load_inspection_route
 from inspection_mission import InspectionMission, check_route
 from r1d_path_tracker import (
     CRUISE_MPS, GOAL_ALIGNMENT_EXIT_DISTANCE, GOAL_DISTANCE, GOAL_HEADING, MOVING_YAW_LIMIT,
@@ -1288,11 +1288,11 @@ class DriveGuard:
         if code != 1:
             raise RuntimeError('an existing R1-D DDS bridge is running or cannot be checked')
 
-    def attach(self, bridge_path, run_directory, straight):
+    def attach(self, bridge_path, run_directory, straight, *, log_name='bridge.log'):
         self.check_command_channels(straight)
         max_vx = MAX_VX if straight else CRUISE_MPS
         max_wz = MOVING_YAW_LIMIT if straight else TURN_YAW_LIMIT
-        with open(os.path.join(run_directory, 'bridge.log'), 'w') as log:
+        with open(os.path.join(run_directory, log_name), 'w') as log:
             return subprocess.Popen([
                 bridge_path, '__name:=' + BRIDGE_NAME.lstrip('/'), '_iface:=eth10',
                 f'_gear_vmax:={self.gear_vmax}', f'_max_vx:={max_vx}', f'_max_wz:={max_wz}',
@@ -1360,7 +1360,8 @@ def main():
     is_straight = args.straight is not None or is_edge
     inspection = args.inspect is not None
     try:
-        boxes, settings = load_inspection(args.inspect) if inspection else ((), None)
+        if inspection:
+            boxes, settings, configured_return = load_inspection_route(args.inspect)
     except (OSError, ValueError, TypeError) as exc:
         parser.error(str(exc))
     try:
@@ -1387,7 +1388,7 @@ def main():
         guard.wait_ready(is_straight)
         guard.load_speed_settings(is_straight)
         if inspection:
-            check_route(guard, boxes)
+            return_pose = check_route(guard, boxes, configured_return)
         if args.mode == 'check':
             guard.check_command_channels(is_straight)
             if is_straight:
@@ -1402,7 +1403,11 @@ def main():
                 raise RuntimeError('chassis bridge connection failed')
             time.sleep(.04)
         if inspection:
-            InspectionMission(guard, bridge, ramp, settings).run(boxes)
+            mission = InspectionMission(guard, bridge, ramp, settings)
+            try:
+                mission.run(boxes, return_pose)
+            finally:
+                bridge = mission.bridge
             reached = True
         elif is_straight:
             straight = guard.prepare_straight(args.straight, edge_target, edge_gap)

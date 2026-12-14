@@ -16,7 +16,7 @@ from inspection import (
     direction, face_approach_command, face_end, face_intersection, face_stopping_distance,
     fit_face, left, outside_turn, supported_face_station,
 )
-from r1d_path_tracker import angle_delta
+from r1d_path_tracker import GOAL_ALIGNMENT_ENTRY_DISTANCE, GOAL_HEADING, angle_delta
 
 
 LOOP_S = .035
@@ -27,7 +27,7 @@ MIN_CORNER_FINISH_DISTANCE_M = .30
 CORNER_FINISH_SPEED_MPS = .08
 
 
-def check_route(guard, boxes):
+def check_route(guard, boxes, configured_return=None):
     grid = guard.samples['map'][1]
     for box in boxes:
         if not static_clear(grid, *box.approach):
@@ -55,7 +55,14 @@ def check_route(guard, boxes):
             raise RuntimeError(f'localization drift while stationary: position_m={drift:.3f} yaw_rad={yaw_drift:.3f}')
         if (stamp - start_stamp).to_sec() >= POSE_CHECK_S and guard.edge_scan() is not None:
             print(f'G1_INSPECT_LOCALIZATION_OK xy={position} yaw_rad={yaw:.3f}', flush=True)
-            return
+            return_pose = configured_return if configured_return is not None else (position, yaw)
+            return_xy, return_yaw = return_pose
+            if not static_clear(grid, *return_xy):
+                raise ValueError(f'return pose {return_xy} is occupied or outside the map')
+            source = 'route' if configured_return is not None else 'start_pose'
+            print(f'G1_INSPECT_RETURN_TARGET source={source} xy={return_xy} '
+                  f'yaw_rad={return_yaw:.3f}', flush=True)
+            return return_pose
         time.sleep(LOOP_S)
     raise RuntimeError('no stable localization and fresh paired LiDAR scan for inspection')
 
@@ -249,19 +256,23 @@ class InspectionMission:
         corner_seed = box.corners[0]
         target_yaw = math.atan2(corner_seed[1] - box.approach[1],
                                 corner_seed[0] - box.approach[0])
+        self.navigate(box.approach, target_yaw, box=box)
+
+    def navigate(self, target_xy, target_yaw, *, box=None):
+        event = 'G1_INSPECT_APPROACH' if box is not None else 'G1_INSPECT_RETURN'
+        label = f'box={box.name}' if box is not None else 'target=home'
         deadline = time.monotonic() + 5.
         while self.goal_output.get_num_connections() < 1:
             self.read()
             if time.monotonic() > deadline:
-                raise RuntimeError('G1 planner is not subscribed to the inspection approach goal')
+                raise RuntimeError(f'G1 planner is not subscribed to {event} goals')
             self.send(Twist())
-        _, (_, position, _) = self.read(reset=True)
-        if math.dist(position, box.approach) <= self.settings.approach_handoff_m:
-            self.finish_approach(box)
+        _, pose = self.read(reset=True)
+        if self.finish_navigation(pose, target_xy, target_yaw, box):
             return
         goal = PoseStamped()
         goal.header.frame_id = 'map'
-        goal.pose.position.x, goal.pose.position.y = box.approach
+        goal.pose.position.x, goal.pose.position.y = target_xy
         goal.pose.orientation.z = math.sin(target_yaw / 2.)
         goal.pose.orientation.w = math.cos(target_yaw / 2.)
         attempt = 0
@@ -273,17 +284,41 @@ class InspectionMission:
             self.guard.previous_pose = None
             self.guard.accept_goal(goal)
             self.goal_output.publish(goal)
-            print(f'G1_INSPECT_APPROACH box={box.name} goal={box.approach} '
+            print(f'{event} {label} goal={target_xy} yaw_rad={target_yaw:.3f} '
                   f'attempt={attempt} goal_stamp={stamp}', flush=True)
-            if self.follow_approach(box, stamp):
+            if self.follow_navigation(target_xy, target_yaw, box, stamp, event, label):
                 return
             self.guard.goal = None
             _, stopped_position, _ = self.settle()
-            print(f'G1_INSPECT_APPROACH_REPLAN box={box.name} previous_goal_stamp={stamp} '
+            print(f'{event}_REPLAN {label} previous_goal_stamp={stamp} '
                   f'next_attempt={attempt + 1} from_xy={stopped_position}', flush=True)
             retry_at = time.monotonic() + 1.
             while time.monotonic() < retry_at:
                 self.send(Twist())
+
+    def finish_navigation(self, pose, target_xy, target_yaw, box):
+        _, position, yaw = pose
+        distance = math.dist(position, target_xy)
+        if box is not None:
+            if distance > self.settings.approach_handoff_m:
+                return False
+            self.finish_approach(box)
+            return True
+        if (distance > GOAL_ALIGNMENT_ENTRY_DISTANCE or abs(angle_delta(target_yaw, yaw)) > GOAL_HEADING
+                or getattr(self.guard, 'teleop_state', 'AUTO') != 'AUTO'):
+            return False
+        self.send(Twist())
+        _, position, yaw = self.settle()
+        distance = math.dist(position, target_xy)
+        heading_error = abs(angle_delta(target_yaw, yaw))
+        if (distance > GOAL_ALIGNMENT_ENTRY_DISTANCE or heading_error > GOAL_HEADING
+                or getattr(self.guard, 'teleop_state', 'AUTO') != 'AUTO'):
+            return False
+        self.guard.goal = None
+        self.ramp.reset()
+        print(f'G1_INSPECT_RETURN_DONE xy={position} error_m={distance:.3f} '
+              f'yaw_error_rad={heading_error:.3f}', flush=True)
+        return True
 
     def finish_approach(self, box):
         self.guard.goal = None
@@ -305,7 +340,7 @@ class InspectionMission:
               f'remaining_m={remaining:.3f} yaw_rad={yaw:.3f} '
               f'corner_range_m={math.dist(stopped_position, corner_seed):.3f} next=find_corner_1', flush=True)
 
-    def follow_approach(self, box, stamp):
+    def follow_navigation(self, target_xy, target_yaw, box, stamp, event, label):
         sent_at = time.monotonic()
         stalled_since = None
         stalled_trajectory = None
@@ -321,15 +356,16 @@ class InspectionMission:
                 stalled_trajectory = None
                 last_state = None
                 self.guard.previous_pose = None
-                print(f'G1_INSPECT_APPROACH_TELEOP_REPLAN box={box.name} '
+                print(f'{event}_TELEOP_REPLAN {label} '
                       f'goal_stamp={stamp}', flush=True)
-            sensors, (_, position, yaw) = self.read()
-            if math.dist(position, box.approach) <= self.settings.approach_handoff_m:
-                self.finish_approach(box)
+            sensors, pose = self.read()
+            _, position, yaw = pose
+            distance = math.dist(position, target_xy)
+            if self.finish_navigation(pose, target_xy, target_yaw, box):
                 return True
             requested = self.guard.command()
             if self.guard.blocked_goal == stamp:
-                print(f'G1_INSPECT_APPROACH_RETRY reason={self.guard.message}', flush=True)
+                print(f'{event}_RETRY reason={self.guard.message}', flush=True)
                 return False
 
             now = time.monotonic()
@@ -349,7 +385,8 @@ class InspectionMission:
             local_path_end = (
                 same_goal
                 and tracker.get('path_remaining_m', math.inf) <= .12
-                and math.dist(position, box.approach) > self.settings.approach_handoff_m
+                and distance > (self.settings.approach_handoff_m if box is not None
+                                else GOAL_ALIGNMENT_ENTRY_DISTANCE)
                 and execution.get('motion_clear') and execution.get('pose_valid')
                 and execution.get('route_occupied') is False
                 and not execution.get('hold_requested')
@@ -357,8 +394,7 @@ class InspectionMission:
             if local_path_end:
                 if local_end_since is None:
                     local_end_since = now
-                    print(f'G1_INSPECT_APPROACH_LOCAL_END box={box.name} '
-                          f'remaining_m={math.dist(position, box.approach):.3f} '
+                    print(f'{event}_LOCAL_END {label} remaining_m={distance:.3f} '
                           f'path_remaining_m={tracker.get("path_remaining_m", math.inf):.3f} '
                           f'trajectory_id={trajectory} action=wait_for_replan', flush=True)
             elif (abs(command.linear.x) > .04
@@ -383,10 +419,10 @@ class InspectionMission:
             state = (reason, published_motion, trajectory, terminal)
             if (state != last_state and now - last_log >= .25) or now - last_log >= 1.:
                 tracking = self.guard.tracker_context or {}
-                print('G1_INSPECT_APPROACH_DIAG ' + json.dumps({
-                    'box': box.name, 'goal_stamp_ns': stamp, 'reason': reason,
+                print(f'{event}_DIAG ' + json.dumps({
+                    'box': box.name if box is not None else None, 'goal_stamp_ns': stamp, 'reason': reason,
                     'pose_xy_m': position, 'yaw_rad': yaw,
-                    'remaining_m': math.dist(position, box.approach),
+                    'remaining_m': distance,
                     'planner_fsm': execution.get('fsm_state'), 'controller_mode': controller.get('mode'),
                     'trajectory_id': trajectory, 'termination_reason': terminal,
                     'execution_progress': execution.get('execution_progress'),
@@ -403,16 +439,14 @@ class InspectionMission:
             self.guard.log_published_command(command)
             self.guard.log_tracker_diagnostic(command)
             if terminal not in (None, 'NONE'):
-                print(f'G1_INSPECT_APPROACH_TERMINAL box={box.name} reason={terminal} '
-                      f'remaining_m={math.dist(position, box.approach):.3f} '
+                print(f'{event}_TERMINAL {label} reason={terminal} remaining_m={distance:.3f} '
                       f'action=resend_goal', flush=True)
                 return False
             if not same_goal and now - sent_at >= APPROACH_STALL_S:
                 return False
             if (local_end_since is not None
                     and now - local_end_since >= APPROACH_LOCAL_END_GRACE_S):
-                print(f'G1_INSPECT_APPROACH_LOCAL_RETRY box={box.name} '
-                      f'remaining_m={math.dist(position, box.approach):.3f} '
+                print(f'{event}_LOCAL_RETRY {label} remaining_m={distance:.3f} '
                       f'action=resend_goal', flush=True)
                 return False
             if stalled_since is not None and now - stalled_since >= APPROACH_STALL_S:
@@ -630,7 +664,9 @@ class InspectionMission:
             self.send_checked(command, sensors, pose, face=face, wall_end=wall_end)
 
     def edge(self, box, index, start_corner, yaw):
-        self.phase = f'edge_{index + 1}_{index + 2}'
+        end_number = (index + 1) % len(box.corners) + 1
+        last_edge = end_number == 1
+        self.phase = f'edge_{index + 1}_{end_number}'
         axis = direction(yaw)
         surface = self.guard.edge_surface
         observations = deque(maxlen=3)
@@ -647,8 +683,8 @@ class InspectionMission:
         last_log = -math.inf
         last_corner_candidate_log = -math.inf
         finish_speed = min(CORNER_FINISH_SPEED_MPS, self.settings.cruise_mps)
-        print(f'G1_INSPECT_EDGE_START box={box.name} from={index + 1} to={index + 2} '
-              f'corner_advance_m={self.settings.corner_advance_m if index < 2 else 0.:.3f}', flush=True)
+        print(f'G1_INSPECT_EDGE_START box={box.name} from={index + 1} to={end_number} '
+              f'corner_advance_m={self.settings.corner_advance_m if not last_edge else 0.:.3f}', flush=True)
         while True:
             sensors, pose = self.read()
             if epoch != self.pose_epoch:
@@ -671,7 +707,7 @@ class InspectionMission:
                 remaining = run.remaining(position)
                 # An outside turn parks the axle past the box corner. Cover that
                 # offset and braking travel while the side panel leaves view.
-                turn_offset = min(self.settings.offset + self.settings.corner_advance_m,
+                turn_offset = min(0. if last_edge else self.settings.offset + self.settings.corner_advance_m,
                                   run.remaining(corner))
                 finish_distance = max(finish_distance, turn_offset + face_stopping_distance(finish_speed))
             near_corner = remaining <= finish_distance
@@ -738,7 +774,7 @@ class InspectionMission:
                             seeded_corners.clear()
                             corner_face = next_face
                             next_heading = next_face.yaw if next_face is not None else turn_yaw
-                            print(f'G1_INSPECT_CORNER number={index + 2} xy={corner} '
+                            print(f'G1_INSPECT_CORNER number={end_number} xy={corner} '
                                   f'edge_length_m={math.dist(start_corner, corner):.3f} '
                                   f'next_yaw_rad={next_heading:.3f}', flush=True)
                     else:
@@ -762,11 +798,11 @@ class InspectionMission:
                             if corner is not None:
                                 turn_yaw = yaw + math.pi / 2.
                                 next_heading = next_face.yaw if next_face is not None else turn_yaw
-                                print(f'G1_INSPECT_CORNER_MEASURED number={index + 2} xy={corner} '
+                                print(f'G1_INSPECT_CORNER_MEASURED number={end_number} xy={corner} '
                                       f'detection=supported_wall_endpoint '
                                       f'edge_length_m={math.dist(start_corner, corner):.3f}', flush=True)
                             elif time.monotonic() - last_corner_candidate_log >= 1.:
-                                print(f'G1_INSPECT_CORNER_MEASUREMENT_CANDIDATE number={index + 2} '
+                                print(f'G1_INSPECT_CORNER_MEASUREMENT_CANDIDATE number={end_number} '
                                       f'observations={len(seeded_corners)} '
                                       f'robot_to_end_m={wall_extent - station:.3f}', flush=True)
                                 last_corner_candidate_log = time.monotonic()
@@ -775,14 +811,14 @@ class InspectionMission:
                 if not corner_finish:
                     last_corner_surface = surface
                 target = (outside_turn(corner, yaw, next_heading, self.settings.offset,
-                                       advance_m=self.settings.corner_advance_m) if index < 2
+                                       advance_m=self.settings.corner_advance_m) if not last_edge
                           else tuple(np.asarray(corner) - self.settings.offset * left(yaw)))
                 self.resume('corner')
             elif wall_extent is not None and wall_extent - station > BODY_FRONT + .02:
                 target = start_corner + (wall_extent - BODY_FRONT - .12) * axis
                 self.resume('corner')
             else:
-                self.hold('corner', f'waiting for wall support or confirmed corner {index + 2}')
+                self.hold('corner', f'waiting for wall support or confirmed corner {end_number}')
                 continue
 
             now = time.monotonic()
@@ -791,10 +827,14 @@ class InspectionMission:
                               target_gap=self.settings.target_gap_m, gap_band=self.settings.gap_band,
                               strict=False, speed_limit=self.settings.cruise_mps)
             run.target = tuple(target)
+            if corner is not None and not last_edge:
+                if self.on_turn_approach(end_number, run.remaining(position)):
+                    # Refresh pose and LiDAR after waiting for the scanner.
+                    continue
             if corner is not None and run.remaining(position) <= .028:
                 stopped_pose = self.settle()
                 stop_error = run.remaining(stopped_pose[1])
-                print(f'G1_INSPECT_EDGE_DONE from={index + 1} to={index + 2} '
+                print(f'G1_INSPECT_EDGE_DONE from={index + 1} to={end_number} '
                       f'stop_error_m={stop_error:.3f}', flush=True)
                 return corner, next_heading
 
@@ -822,19 +862,42 @@ class InspectionMission:
                               wall_end=None if corner_finish or wall_extent is None else wall_extent - station,
                               box_corner=corner, corner_face=corner_face)
 
-    def run(self, boxes):
+    def on_turn_approach(self, corner_number, remaining_m):
+        return False
+
+    def on_box_ready(self):
+        pass
+
+    def turn_to_next_face(self, corner_number, yaw):
+        self.rotate(yaw)
+
+    def on_box_finished(self, box):
+        pass
+
+    def run(self, boxes, return_pose):
         for box in boxes:
             self.guard.inspection_direct_mode = False
             self.approach(box)
             corner, yaw = self.find_start(box)
             self.guard.inspection_direct_mode = True
             yaw = self.align_start(corner, yaw)
-            for edge in range(4):
+            self.on_box_ready()
+            for edge in range(len(box.corners)):
                 corner, yaw = self.edge(box, edge, corner, yaw)
-                if edge < 3:
-                    self.phase = f'turn_corner_{edge + 2}'
-                    print(f'G1_INSPECT_TURN corner={edge + 2} target_yaw_rad={yaw:.3f}', flush=True)
-                    self.rotate(yaw)
-                    self.phase = f'find_face_{edge + 2}_{edge + 3}'
+                next_index = edge + 1
+                if next_index < len(box.corners):
+                    corner_number = next_index + 1
+                    next_end = (next_index + 1) % len(box.corners) + 1
+                    self.phase = f'turn_corner_{corner_number}'
+                    print(f'G1_INSPECT_TURN corner={corner_number} target_yaw_rad={yaw:.3f}', flush=True)
+                    self.turn_to_next_face(corner_number, yaw)
+                    self.phase = f'find_face_{corner_number}_{next_end}'
                     yaw = self.approach_box_face(corner, yaw, align=False)
             print(f'G1_INSPECT_BOX_1234_DONE box={box.name}', flush=True)
+            self.on_box_finished(box)
+        self.return_home(return_pose)
+
+    def return_home(self, return_pose):
+        self.phase = 'return_home'
+        self.guard.inspection_direct_mode = False
+        self.navigate(*return_pose)
